@@ -2,6 +2,16 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M5：BitTorrent（.torrent / magnet）
+
+- 基于 `github.com/anacrolix/torrent`：`.torrent`（HTTP 拉取后 `metainfo.Load`）与 `magnet:?xt=...`
+- 开启 DHT（`NoDHT=false`）与 tracker；默认下载全部文件到 `dir`（多文件 torrent 落到 `dir/<torrent名>/...`）
+- 关闭 UPnP 端口映射噪音；`Options.BTPeers`（`host:port` 列表）可手动加 peer（内网/无 tracker 场景、测试用）
+- 进度：`t.BytesCompleted()` → `done`，`t.Length()` → `total`；完成后关闭客户端（不做种）
+- 限制：不做种/上传（`NoUpload=true`），选择性下载文件、限速（BT 也走 `SpeedLimit`? 未接 anacrolix limiter——**待做**）v1 暂未支持
+- 测试：本地 seeder + 手动 peer 的 `.torrent` 端到端下载（内容 sha 一致）通过
+- 备注：引入 BT 后二进制从 ~11 MB 涨到 ~27 MB（anacrolix + sqlite 依赖）
+
 ## M4：HLS / DASH
 
 - **HLS（`.m3u8`）**：主清单→选最高 BANDWIDTH 的变体；媒体清单解析 `EXT-X-MAP`（init）、

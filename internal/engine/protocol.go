@@ -44,8 +44,8 @@ var protocolCatalog = []ProtocolStatus{
 	{ProtocolMetalink, false, "计划：M2"},
 	{ProtocolHLS, true, "HLS VOD（m3u8，AES-128，分片并发+拼接）"},
 	{ProtocolDASH, true, "DASH VOD（mpd，SegmentTemplate/SegmentList）"},
-	{ProtocolTorrent, false, "计划：M4"},
-	{ProtocolMagnet, false, "计划：M4"},
+	{ProtocolTorrent, true, "BitTorrent .torrent（anacrolix/torrent）"},
+	{ProtocolMagnet, true, "magnet 链接（DHT/tracker）"},
 	{ProtocolED2K, false, "计划：P2"},
 	{ProtocolFile, false, "本地文件暂不处理"},
 }
@@ -134,6 +134,8 @@ func (e *Engine) ProbeURL(ctx context.Context, rawURL string, opts Options, clie
 		return e.probe(ctx, rawURL, opts, client)
 	case "":
 		return nil, fmt.Errorf("cannot detect protocol for %q", rawURL)
+	case ProtocolTorrent, ProtocolMagnet:
+		return &probeInfo{FileName: nameFromURL(rawURL)}, nil
 	case ProtocolHLS, ProtocolDASH:
 		u, uerr := url.Parse(rawURL)
 		nm := ""

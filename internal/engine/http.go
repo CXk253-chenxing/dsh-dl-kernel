@@ -273,6 +273,8 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		return e.downloadHLS(ctx, ts, opts)
 	case ProtocolDASH:
 		return e.downloadDASH(ctx, ts, opts)
+	case ProtocolTorrent, ProtocolMagnet:
+		return e.downloadTorrent(ctx, ts, opts)
 	}
 
 	client := e.clientFor(opts)

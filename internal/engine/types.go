@@ -33,6 +33,8 @@ type Options struct {
 	TimeoutMs        int64             `json:"timeoutMs,omitempty"` // 单任务超时
 	CleanupOnFailure bool              `json:"cleanupOnFailure,omitempty"`
 	AutoMirror       bool              `json:"autoMirror,omitempty"`
+	BTPeers          []string          `json:"btPeers,omitempty"`      // 手动 peer "host:port"
+	BTListenPort     int               `json:"btListenPort,omitempty"` // 0 = 随机
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。
