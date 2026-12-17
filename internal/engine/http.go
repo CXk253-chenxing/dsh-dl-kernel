@@ -268,7 +268,11 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	ts.mu.Lock()
 	ts.client = client
 	ts.mu.Unlock()
-	info, err := e.probe(ctx, t.URL, opts, client)
+	proto := DetectProtocol(t.URL)
+	ts.mu.Lock()
+	ts.task.Protocol = string(proto)
+	ts.mu.Unlock()
+	info, err := e.ProbeURL(ctx, t.URL, opts, client)
 	if err != nil {
 		return err
 	}
@@ -324,6 +328,12 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	defer fh.Close()
 	if ts.task.SupportsRange && ts.task.Total > 0 {
 		_ = fh.Truncate(ts.task.Total)
+	}
+	ts.mu.Lock()
+	wasResumed := len(ts.task.Segments) > 0 && ts.task.Total > 0
+	ts.mu.Unlock()
+	if wasResumed {
+		e.validateResume(ts, fh, opts)
 	}
 
 	// 进度与状态持久化
@@ -626,6 +636,9 @@ func (e *Engine) downloadSegment(ctx context.Context, ts *taskState, index int, 
 		}
 		err := e.segmentOnce(ctx, ts, index, url, total, fh)
 		if err == nil {
+			if opts.VerifyResume {
+				e.recordSegmentHash(ts, index, fh)
+			}
 			return nil
 		}
 		lastErr = err
@@ -872,4 +885,78 @@ func (e *Engine) downloadSingle(ctx context.Context, ts *taskState, fh *os.File)
 		return retryable("incomplete: got %d want %d", pos, ts.task.Total)
 	}
 	return nil
+}
+
+// hashRange 对 fh 的 [begin, end] 区间做 SHA-256。
+func hashRange(fh *os.File, begin, end int64) (string, error) {
+	if end < begin {
+		return "", nil
+	}
+	h := sha256.New()
+	sr := io.NewSectionReader(fh, begin, end-begin+1)
+	if _, err := io.Copy(h, sr); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// validateResume 续传前校验：part 文件完整性、分段边界、可选的逐段 hash 校验。
+func (e *Engine) validateResume(ts *taskState, fh *os.File, opts Options) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if len(ts.task.Segments) == 0 {
+		return
+	}
+	if fi, err := fh.Stat(); err == nil && ts.task.Total > 0 && fi.Size() < ts.task.Total {
+		// .part 被截断/丢失：旧进度不可信，整体重下
+		ts.task.Segments = PlanSegments(ts.task.Total, ts.task.Options.Connections, ts.task.Options.MinSegmentSize)
+		ts.done = 0
+		return
+	}
+	var sum int64
+	for i := range ts.task.Segments {
+		seg := &ts.task.Segments[i]
+		if seg.Done < 0 {
+			seg.Done = 0
+		}
+		if seg.Done > seg.SegmentTotal() {
+			seg.Done = seg.SegmentTotal()
+		}
+		if seg.Done == seg.SegmentTotal() {
+			seg.Complete = true
+		}
+		sum += seg.Done
+	}
+	ts.done = sum
+	if !opts.VerifyResume {
+		return
+	}
+	for i := range ts.task.Segments {
+		seg := &ts.task.Segments[i]
+		if !seg.Complete || seg.Hash == "" {
+			continue
+		}
+		got, err := hashRange(fh, seg.Begin, seg.End)
+		if err != nil || !strings.EqualFold(got, seg.Hash) {
+			// 段数据被破坏：只重下这一段
+			ts.done -= seg.Done
+			seg.Done = 0
+			seg.Complete = false
+			seg.Hash = ""
+		}
+	}
+}
+
+// recordSegmentHash 在段下载完成后记录其 SHA-256（VerifyResume 开启时）。
+func (e *Engine) recordSegmentHash(ts *taskState, index int, fh *os.File) {
+	ts.mu.Lock()
+	seg := ts.task.Segments[index]
+	ts.mu.Unlock()
+	h, err := hashRange(fh, seg.Begin, seg.End)
+	if err != nil {
+		return
+	}
+	ts.mu.Lock()
+	ts.task.Segments[index].Hash = h
+	ts.mu.Unlock()
 }

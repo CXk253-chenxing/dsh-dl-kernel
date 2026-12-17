@@ -106,12 +106,19 @@ func (e *Engine) loadStates() {
 		for _, s := range t.Segments {
 			done += s.Done
 		}
+		if done == 0 && t.Downloaded > 0 {
+			done = t.Downloaded
+		}
+		if done == 0 && t.Status == StatusCompleted {
+			done = t.Total
+		}
 		e.tasks[t.ID] = &taskState{task: t, doneCh: make(chan struct{}), limiter: NewLimiter(t.Options.SpeedLimit), done: done}
 	}
 }
 
 func (e *Engine) saveState(ts *taskState) {
 	ts.mu.Lock()
+	ts.task.Downloaded = ts.done
 	t := ts.task
 	ts.mu.Unlock()
 	raw, err := json.MarshalIndent(t, "", "  ")
@@ -400,4 +407,27 @@ func (e *Engine) acquireHostSlot(host string) func() {
 	e.hostSemMu.Unlock()
 	ch <- struct{}{}
 	return func() { <-ch }
+}
+
+// TaskView 是给列表接口用的：Task + 运行期进度。
+type TaskView struct {
+	Task
+	Done int64 `json:"done"`
+}
+
+// ListViews 返回带运行期进度（done）的任务列表。
+func (e *Engine) ListViews() []TaskView {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]TaskView, 0, len(e.tasks))
+	for _, ts := range e.tasks {
+		ts.mu.Lock()
+		done := ts.done
+		if done == 0 && ts.task.Status == StatusCompleted {
+			done = ts.task.Total
+		}
+		out = append(out, TaskView{Task: ts.task, Done: done})
+		ts.mu.Unlock()
+	}
+	return out
 }

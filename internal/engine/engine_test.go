@@ -327,3 +327,123 @@ func TestStealSegment(t *testing.T) {
 		t.Fatalf("helper range wrong: %+v victim=%+v", helper, victim)
 	}
 }
+
+func TestDetectProtocol(t *testing.T) {
+	cases := map[string]Protocol{
+		"https://x/y":             ProtocolHTTPS,
+		"http://x/y":              ProtocolHTTP,
+		"http://x/video.m3u8?t=1": ProtocolHLS,
+		"https://x/a.mpd":         ProtocolDASH,
+		"https://x/a.torrent":     ProtocolTorrent,
+		"ftp://x/y":               ProtocolFTP,
+		"ftps://x/y":              ProtocolFTPS,
+		"sftp://x/y":              ProtocolSFTP,
+		"magnet:?xt=urn:btih:abc": ProtocolMagnet,
+		"ed2k://|file|a|1|abc|/":  ProtocolED2K,
+		"https://x/a.meta4":       ProtocolMetalink,
+		"file:///tmp/a":           ProtocolFile,
+	}
+	for in, want := range cases {
+		if got := DetectProtocol(in); got != want {
+			t.Errorf("DetectProtocol(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestUnsupportedProtocolFailsCleanly(t *testing.T) {
+	eng := New(t.TempDir(), nil)
+	task, err := eng.Add("magnet:?xt=urn:btih:abcdef", Options{Dir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusFailed {
+		t.Fatalf("status=%s", done.Status)
+	}
+	if !strings.Contains(done.Error, "not implemented") {
+		t.Fatalf("error=%q", done.Error)
+	}
+	if done.Protocol != "magnet" {
+		t.Fatalf("protocol=%q", done.Protocol)
+	}
+}
+
+func TestResumeVerifyDetectsCorruption(t *testing.T) {
+	payload := makePayload(1 << 20)
+	srv := rangeServer(payload, `"v3"`, true)
+	dir := t.TempDir()
+	eng := New(t.TempDir(), nil)
+	task, err := eng.Add(srv.URL+"/v.bin", Options{
+		Connections: 4, MinSegmentSize: 256 << 10, Retries: 2, Dir: dir,
+		SpeedLimit: 400 << 10, VerifyResume: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(1300 * time.Millisecond)
+	if err := eng.Pause(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 等 paused
+	deadline := time.Now().Add(10 * time.Second)
+	var paused *Task
+	for time.Now().Before(deadline) {
+		list := eng.List()
+		if len(list) == 1 && list[0].Status == StatusPaused {
+			p := list[0]
+			paused = &p
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if paused == nil {
+		t.Fatalf("not paused: %+v", eng.List())
+	}
+	// 找一个已完成段并破坏它的一个字节
+	partPath := filepath.Join(dir, paused.Name+".part")
+	f, err := os.OpenFile(partPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := false
+	for _, seg := range paused.Segments {
+		if seg.Complete && seg.SegmentTotal() > 10 {
+			off := seg.Begin + 5
+			var b [1]byte
+			if _, err := f.ReadAt(b[:], off); err != nil {
+				t.Fatal(err)
+			}
+			b[0] ^= 0xff
+			if _, err := f.WriteAt(b[:], off); err != nil {
+				t.Fatal(err)
+			}
+			hit = true
+			break
+		}
+	}
+	f.Close()
+	if !hit {
+		t.Skip("no completed segment at pause point")
+	}
+	if err := eng.Resume(task.ID); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, done.Name))
+	if shaOf(got) != shaOf(payload) {
+		t.Fatal("corrupted byte was not repaired by VerifyResume")
+	}
+}

@@ -21,6 +21,8 @@ func usage() {
 用法：
   dsh-dl fetch <url> [选项]     下载一个直链
   dsh-dl serve [选项]            NDJSON 服务模式（stdin 命令 / stdout 事件）
+  dsh-dl detect <url>            协议探测（打印 JSON：协议/大小/Range/ETag/文件名）
+  dsh-dl protocols               列出协议支持状态
   dsh-dl version
 
 选项：
@@ -40,7 +42,8 @@ func usage() {
   --max-concurrent <n> 同时下载任务数（默认 0 不限）
   --global-rate <n>    全局限速（字节/秒，默认 0）
   --host-limit <n>     每主机连接上限（默认 16）
-  --resume             启动时自动恢复暂停的任务（serve）`)
+  --resume             启动时自动恢复暂停的任务（serve）
+  --verify-resume      续传时按段 SHA-256 校验已下载数据`)
 }
 
 func main() {
@@ -55,6 +58,12 @@ func main() {
 		os.Exit(cmdFetch(os.Args[2:]))
 	case "serve":
 		os.Exit(cmdServe(os.Args[2:]))
+	case "detect":
+		os.Exit(cmdDetect(os.Args[2:]))
+	case "protocols":
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(engine.Protocols())
 	default:
 		usage()
 		os.Exit(2)
@@ -80,6 +89,7 @@ func cmdFetch(args []string) int {
 	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent tasks")
 	globalRate := fs.Int64("global-rate", 0, "global rate limit")
 	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
+	verifyResume := fs.Bool("verify-resume", false, "verify per-segment hashes on resume")
 	// 允许 URL 写在选项前（Go flag 遇到首个非选项就停止解析，这里把首个位置参数挪到末尾）
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
@@ -117,6 +127,7 @@ func cmdFetch(args []string) int {
 		Connections: *conns, MinSegmentSize: *minSeg, SpeedLimit: *rate,
 		SHA256: *sha, Retries: *retries, Dir: *dir, Name: *name,
 		Proxy: *proxy, Headers: headers.Map(), UserAgent: *ua, Priority: *priority,
+		VerifyResume: *verifyResume,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
@@ -265,7 +276,7 @@ func cmdServe(args []string) int {
 				write(map[string]any{"ev": "ok", "op": "cancel", "id": req.ID})
 			}
 		case "list":
-			write(map[string]any{"ev": "list", "tasks": eng.List()})
+			write(map[string]any{"ev": "list", "tasks": eng.ListViews()})
 		case "limit":
 			eng.GlobalLimiter().SetRate(req.Rate)
 			write(map[string]any{"ev": "ok", "op": "limit", "rate": req.Rate})
@@ -276,5 +287,62 @@ func cmdServe(args []string) int {
 			write(map[string]any{"ev": "error", "message": "unknown op: " + req.Op})
 		}
 	}
+	return 0
+}
+
+func cmdDetect(args []string) int {
+	fs := flag.NewFlagSet("detect", flag.ContinueOnError)
+	proxy := fs.String("proxy", "", "proxy url")
+	headers := headerFlag{}
+	fs.Var(&headers, "header", "custom header k:v")
+	ua := fs.String("user-agent", "", "user agent")
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		args = append(append([]string{}, args[1:]...), args[0])
+	}
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() < 1 {
+		fmt.Fprintln(os.Stderr, "缺少 url")
+		return 2
+	}
+	rawURL := fs.Arg(0)
+	proto := engine.DetectProtocol(rawURL)
+	out := map[string]any{"url": rawURL, "protocol": string(proto)}
+	implemented := false
+	for _, p := range engine.Protocols() {
+		if p.Protocol == proto {
+			implemented = p.Implemented
+			out["note"] = p.Note
+		}
+	}
+	out["implemented"] = implemented
+	if !implemented {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+		return 0
+	}
+	eng := engine.NewWithConfig(defaultStateDir(), engine.Config{}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	opts := engine.Options{Proxy: *proxy, Headers: headers.Map(), UserAgent: *ua}
+	// ProbeURL 需要 task 的 Options/client，这里直接用 HTTP 探测路径（等价于 add 前的预检）。
+	info, err := eng.ProbeURLWithOptions(ctx, rawURL, opts)
+	if err != nil {
+		out["error"] = err.Error()
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(out)
+		return 1
+	}
+	out["total"] = info.Total
+	out["supportsRange"] = info.SupportsRange
+	out["etag"] = info.ETag
+	out["lastModified"] = info.LastModified
+	out["fileName"] = info.FileName
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	_ = enc.Encode(out)
 	return 0
 }

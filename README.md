@@ -2,6 +2,15 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M1.1：续传校验 + 协议探测
+
+- **续传校验**（`--verify-resume`）：每段完成后记录其 SHA-256，续传前逐段校验，坏段只重下该段；
+  同时校验 `.part` 是否存在/够长、分段边界、clamp `Done`，以及 ETag/Last-Modified/Total 是否变化
+- **协议探测**：`DetectProtocol(url)` 统一识别 http/https/ftp/ftps/sftp/magnet/ed2k/torrent/metalink/hls/dash；
+  `ProbeURL` 按协议分派（当前只有 http/https 真正探测，其余返回 `UnsupportedProtocolError` 并把协议记到任务上）；
+  `dsh-dl detect <url>` 打印探测结果；`dsh-dl protocols` 列出协议支持状态（后续 M2/M3/M4 直接往里填）
+- `list` 事件返回带运行期 `done` 的任务视图（进度百分比正确）；`downloaded` 也会持久化（单流任务重启后进度不丢）
+
 ## M1 已完成（在 M0 之上）
 
 - **慢启动**：1 个连接起步，收到首批数据即翻倍（1→2→4→8→16），上限 = 连接数 / 每主机连接数

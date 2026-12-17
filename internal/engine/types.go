@@ -27,14 +27,16 @@ type Options struct {
 	Proxy          string            `json:"proxy,omitempty"`
 	UserAgent      string            `json:"userAgent,omitempty"`
 	Priority       int               `json:"priority,omitempty"`
+	VerifyResume   bool              `json:"verifyResume,omitempty"`
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。
 type Segment struct {
-	Begin    int64 `json:"begin"`
-	End      int64 `json:"end"`
-	Done     int64 `json:"done"`
-	Complete bool  `json:"complete"`
+	Begin    int64  `json:"begin"`
+	End      int64  `json:"end"`
+	Done     int64  `json:"done"`
+	Complete bool   `json:"complete"`
+	Hash     string `json:"hash,omitempty"` // 该段 SHA-256（VerifyResume 时记录/校验）
 
 	// 运行期字段（不持久化）
 	worker    int       `json:"-"`
@@ -60,6 +62,8 @@ type Task struct {
 	ETag          string     `json:"etag,omitempty"`
 	LastModified  string     `json:"lastModified,omitempty"`
 	SupportsRange bool       `json:"supportsRange"`
+	Protocol      string     `json:"protocol,omitempty"`
+	Downloaded    int64      `json:"downloaded,omitempty"`
 	Segments      []Segment  `json:"segments,omitempty"`
 	Status        Status     `json:"status"`
 	Error         string     `json:"error,omitempty"`
