@@ -353,7 +353,9 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		}
 	}
 	if !resumed {
-		ts.task.Name = uniqueName(ts.task.Dir, ts.task.Name)
+		ts.task.Segments = nil
+		ts.done = 0
+		ts.task.Name = e.reserveName(ts)
 	}
 	ts.task.Total = info.Total
 	ts.task.ETag = info.ETag
@@ -840,6 +842,10 @@ func (e *Engine) downloadSingle(ctx context.Context, ts *taskState, fh *os.File)
 		client = httpClient
 	}
 	ts.mu.Unlock()
+	ts.mu.Lock()
+	ts.done = 0
+	ts.mu.Unlock()
+	_ = fh.Truncate(0)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err

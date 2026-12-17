@@ -2,6 +2,15 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M5.1 集成校验与修复（把各协议真正接进同一套机制）
+
+- **限速贯通**：HLS/DASH 分片下载接入 `throttle`（全局+任务）；BT 接入 anacrolix `DownloadRateLimiter`（按 `Options.SpeedLimit`）
+- **进度计数归零**：单流回退 / HLS / DASH 重新开始时 `done` 清零（之前暂停后再跑会累加导致百分比 >100%）；单流重跑同时截断 `.part`
+- **同名并发任务竞态**：批量加同一个文件（无 name）时，`uniqueName` 检查与占用存在竞态 → 两任务写同一个 `.part`，一个失败。
+  改为引擎级 **`reserveName`**（保留表 + 文件系统双检查），同批同名任务自动得到 `name (1)` 等不同名
+- **网络 e2e（真实 CDN）**：批量 add 2 个相同 URL → 2.5s 后 `kill -9` → `serve --resume` → 两任务都续传完成、两个不同文件名、内容完整
+- 新增测试：`TestHLSSpeedLimitApplied`、`TestAutoMirrorPrefix`、`TestSameNameTasksGetDistinctFiles`（共 **27** 个）
+
 ## M5：BitTorrent（.torrent / magnet）
 
 - 基于 `github.com/anacrolix/torrent`：`.torrent`（HTTP 拉取后 `metainfo.Load`）与 `magnet:?xt=...`

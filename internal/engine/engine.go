@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -36,6 +37,9 @@ type Engine struct {
 
 	hostSemMu sync.Mutex
 	hostSems  map[string]chan struct{}
+
+	nameMu   sync.Mutex
+	reserved map[string]string // targetPath → taskID（防止并发任务选到同一文件名）
 }
 
 type taskState struct {
@@ -69,6 +73,7 @@ func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 		e.hostLimit = 16
 	}
 	e.hostSems = map[string]chan struct{}{}
+	e.reserved = map[string]string{}
 	e.globalLim = NewLimiter(cfg.GlobalRate)
 	_ = os.MkdirAll(e.stateDir, 0o755)
 	e.loadStates()
@@ -478,4 +483,32 @@ func (e *Engine) Retry(id string) error {
 		e.startTask(ts)
 	}
 	return nil
+}
+
+// reserveName 为任务保留一个不与已有文件/其它任务冲突的目标文件名。
+func (e *Engine) reserveName(ts *taskState) string {
+	base := ts.task.Name
+	if base == "" {
+		base = "download.bin"
+	}
+	e.nameMu.Lock()
+	defer e.nameMu.Unlock()
+	for i := 0; i < 2000; i++ {
+		candidate := base
+		if i > 0 {
+			ext := filepath.Ext(base)
+			stem := strings.TrimSuffix(base, ext)
+			candidate = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		target := filepath.Join(ts.task.Dir, candidate)
+		if owner, taken := e.reserved[target]; taken && owner != ts.task.ID {
+			continue
+		}
+		if _, err := os.Stat(target); err == nil {
+			continue
+		}
+		e.reserved[target] = ts.task.ID
+		return candidate
+	}
+	return base
 }

@@ -283,6 +283,7 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 	ts.mu.Lock()
 	ts.task.Name = name
 	ts.task.Protocol = string(ProtocolHLS)
+	ts.done = 0
 	ts.mu.Unlock()
 
 	// 取 key（每个 key URI 一次）
@@ -445,6 +446,14 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = derr
+					}
+					mu.Unlock()
+					return
+				}
+				if terr := e.throttle(ctx, ts, int64(len(data))); terr != nil {
+					mu.Lock()
+					if firstErr == nil {
+						firstErr = terr
 					}
 					mu.Unlock()
 					return

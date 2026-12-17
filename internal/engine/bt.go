@@ -13,6 +13,7 @@ import (
 
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
+	"golang.org/x/time/rate"
 )
 
 // parseBTPeers 把 "host:port" 转成 torrent.PeerInfo。
@@ -56,6 +57,13 @@ func (e *Engine) downloadTorrent(ctx context.Context, ts *taskState, opts Option
 	cfg.NoDHT = false
 	cfg.DisableTrackers = false
 	cfg.NoUpload = true
+	if opts.SpeedLimit > 0 {
+		burst := opts.SpeedLimit / 4
+		if burst < 64<<10 {
+			burst = 64 << 10
+		}
+		cfg.DownloadRateLimiter = rate.NewLimiter(rate.Limit(opts.SpeedLimit), int(burst))
+	}
 	cfg.Seed = false
 	cfg.NoDefaultPortForwarding = true
 	cfg.ListenPort = opts.BTListenPort

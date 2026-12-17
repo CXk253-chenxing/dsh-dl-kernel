@@ -178,3 +178,35 @@ func TestDASHSegmentTemplate(t *testing.T) {
 		t.Fatalf("protocol=%s", done.Protocol)
 	}
 }
+
+func TestHLSSpeedLimitApplied(t *testing.T) {
+	seg := bytes.Repeat([]byte("x"), 64<<10)
+	m := map[string][]byte{}
+	var pl strings.Builder
+	pl.WriteString("#EXTM3U\n")
+	for i := 0; i < 3; i++ {
+		name := fmt.Sprintf("sp%d.ts", i)
+		m["/"+name] = seg
+		pl.WriteString(fmt.Sprintf("#EXTINF:2,\n%s\n", name))
+	}
+	pl.WriteString("#EXT-X-ENDLIST\n")
+	m["/slow.m3u8"] = []byte(pl.String())
+	srv := serveStatic(t, m)
+	defer srv.Close()
+	dir := t.TempDir()
+	eng := New(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	start := time.Now()
+	task, _ := eng.Add(srv.URL+"/slow.m3u8", Options{Dir: dir, Connections: 1, SpeedLimit: 64 << 10})
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+	if elapsed := time.Since(start); elapsed < 1200*time.Millisecond {
+		t.Fatalf("HLS speed limit not applied: finished in %v (192KB at 64KB/s should take ~3s)", elapsed)
+	}
+}
