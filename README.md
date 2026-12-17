@@ -2,6 +2,17 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M2：多源镜像 / Metalink / FTP / SFTP
+
+- **多源镜像**（`Options.Mirrors` / `--mirror` / `mirrors`）：镜像先探测，只接受「支持 Range 且总长一致」的；
+  每个分片按尝试序号轮换主源/镜像；**主源探测失败会自动从镜像里选一个能用的**（并替换任务 URL）
+- **Metalink（RFC 5854 `.meta4`）**：解析 `<file>/<size>/<hash>/<url priority>`，展开成任务；
+  第一个 URL 作主源、其余作镜像；sha-256 自动用于校验；`AddAuto` 自动识别 `.meta4/.metalink`
+- **FTP / FTPS**（`github.com/jlaffaye/ftp`）：匿名/账号密码、SIZE、`REST` 断点续传、FTPS 显式 TLS
+- **SFTP**（`github.com/pkg/sftp` + `golang.org/x/crypto/ssh`）：密码（URL）或私钥（`?key=/path`），断点续传
+- CLI：`--mirror <url>`（可重复）；`detect`/`protocols` 中 ftp/ftps/sftp 标记为已实现
+- 测试：本地最小 FTP 服务器、SSH/SFTP 服务器、双源镜像故障切换、Metalink 解析与下载 —— **15 个测试全过**
+
 ## M1.1：续传校验 + 协议探测
 
 - **续传校验**（`--verify-resume`）：每段完成后记录其 SHA-256，续传前逐段校验，坏段只重下该段；

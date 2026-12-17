@@ -28,6 +28,7 @@ type Options struct {
 	UserAgent      string            `json:"userAgent,omitempty"`
 	Priority       int               `json:"priority,omitempty"`
 	VerifyResume   bool              `json:"verifyResume,omitempty"`
+	Mirrors        []string          `json:"mirrors,omitempty"`
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。

@@ -447,3 +447,95 @@ func TestResumeVerifyDetectsCorruption(t *testing.T) {
 		t.Fatal("corrupted byte was not repaired by VerifyResume")
 	}
 }
+
+func TestMirrorFailover(t *testing.T) {
+	payload := makePayload(1 << 20)
+	// 主源：探测能过（bytes=0-0），但真正的分段请求一律 500
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "bytes=0-0" {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-0/%d", len(payload)))
+			w.Header().Set("Content-Length", "1")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(payload[:1])
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer bad.Close()
+	good := rangeServer(payload, `"g1"`, true)
+	defer good.Close()
+
+	eng := New(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	task, err := eng.Add(bad.URL+"/f.bin", Options{
+		Connections: 4, MinSegmentSize: 256 << 10, Retries: 2, Dir: t.TempDir(), Mirrors: []string{good.URL + "/f.bin"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+	if len(done.Mirrors) != 1 {
+		t.Fatalf("mirrors=%v", done.Mirrors)
+	}
+	got, _ := os.ReadFile(filepath.Join(done.Dir, done.Name))
+	if shaOf(got) != shaOf(payload) {
+		t.Fatal("content mismatch via mirror")
+	}
+}
+
+func TestMetalink(t *testing.T) {
+	payload := makePayload(700 << 10)
+	good := rangeServer(payload, `"m1"`, true)
+	defer good.Close()
+	meta := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<metalink xmlns="urn:ietf:params:xml:ns:metalink">
+  <file name="meta.bin">
+    <size>%d</size>
+    <hash type="sha-256">%s</hash>
+    <url priority="1">%s/dead.bin</url>
+    <url priority="2">%s/meta.bin</url>
+  </file>
+</metalink>`, len(payload), shaOf(payload), good.URL, good.URL)
+	doc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(meta))
+	}))
+	defer doc.Close()
+
+	files, err := ParseMetalink([]byte(meta))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 || files[0].Name != "meta.bin" || files[0].Hashes["sha-256"] != shaOf(payload) || len(files[0].URLs) != 2 {
+		t.Fatalf("parse result: %+v", files)
+	}
+
+	dir := t.TempDir()
+	eng := New(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	tasks, err := eng.AddAuto(ctx, doc.URL+"/x.meta4", Options{Connections: 4, MinSegmentSize: 128 << 10, Dir: dir, Retries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 1 {
+		t.Fatalf("tasks=%d", len(tasks))
+	}
+	done, err := eng.Wait(ctx, tasks[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, "meta.bin"))
+	if shaOf(got) != shaOf(payload) {
+		t.Fatal("content mismatch")
+	}
+}

@@ -264,6 +264,13 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	opts := t.Options
 	ts.mu.Unlock()
 
+	switch proto := DetectProtocol(t.URL); proto {
+	case ProtocolFTP, ProtocolFTPS:
+		return e.downloadFTP(ctx, ts, opts)
+	case ProtocolSFTP:
+		return e.downloadSFTP(ctx, ts, opts)
+	}
+
 	client := e.clientFor(opts)
 	ts.mu.Lock()
 	ts.client = client
@@ -272,9 +279,39 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	ts.mu.Lock()
 	ts.task.Protocol = string(proto)
 	ts.mu.Unlock()
-	info, err := e.ProbeURL(ctx, t.URL, opts, client)
+	primaryURL := t.URL
+	info, err := e.ProbeURL(ctx, primaryURL, opts, client)
 	if err != nil {
-		return err
+		// 主源不可用（例如 Metalink 里排第一的链接已失效）：从镜像里挑一个能用的
+		for _, m := range opts.Mirrors {
+			if mi, merr := e.probe(ctx, m, opts, client); merr == nil {
+				info, err, primaryURL = mi, nil, m
+				break
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	// 多源镜像：只保留「支持 Range 且总长一致」的
+	mirrors := make([]string, 0, len(opts.Mirrors))
+	for _, m := range opts.Mirrors {
+		m = strings.TrimSpace(m)
+		if m == "" || m == primaryURL {
+			continue
+		}
+		mi, merr := e.probe(ctx, m, opts, client)
+		if merr != nil {
+			continue
+		}
+		if !mi.SupportsRange {
+			continue
+		}
+		if info.Total > 0 && mi.Total > 0 && mi.Total != info.Total {
+			continue
+		}
+		mirrors = append(mirrors, m)
 	}
 
 	ts.mu.Lock()
@@ -310,6 +347,8 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	ts.task.ETag = info.ETag
 	ts.task.LastModified = info.LastModified
 	ts.task.SupportsRange = info.SupportsRange
+	ts.task.URL = primaryURL
+	ts.task.Mirrors = mirrors
 	if info.SupportsRange && info.Total > 0 && len(ts.task.Segments) == 0 {
 		ts.task.Segments = PlanSegments(info.Total, opts.Connections, opts.MinSegmentSize)
 	}
@@ -336,40 +375,8 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		e.validateResume(ts, fh, opts)
 	}
 
-	// 进度与状态持久化
-	stop := make(chan struct{})
-	var tickerWG sync.WaitGroup
-	tickerWG.Add(1)
-	go func() {
-		defer tickerWG.Done()
-		tick := time.NewTicker(250 * time.Millisecond)
-		save := time.NewTicker(time.Second)
-		defer tick.Stop()
-		defer save.Stop()
-		var lastDone int64
-		lastAt := time.Now()
-		for {
-			select {
-			case <-stop:
-				return
-			case <-tick.C:
-				ts.mu.Lock()
-				done := ts.done
-				total := ts.task.Total
-				ts.mu.Unlock()
-				now := time.Now()
-				speed := float64(done-lastDone) / now.Sub(lastAt).Seconds()
-				lastDone, lastAt = done, now
-				e.emitEvent(Event{Type: "progress", ID: ts.task.ID, Total: total, Done: done, Speed: speed})
-			case <-save.C:
-				e.saveState(ts)
-			}
-		}
-	}()
-	defer func() {
-		close(stop)
-		tickerWG.Wait()
-	}()
+	stopProgress := e.startProgressTicker(ts)
+	defer stopProgress()
 
 	var dlErr error
 	if ts.task.SupportsRange && ts.task.Total > 0 {
@@ -381,34 +388,7 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		return dlErr
 	}
 
-	// 校验
-	ts.mu.Lock()
-	done := ts.done
-	ts.mu.Unlock()
-	_ = done
-	if opts.SHA256 != "" {
-		got, herr := fileSHA256(partPath)
-		if herr != nil {
-			return herr
-		}
-		if !strings.EqualFold(got, opts.SHA256) {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, opts.SHA256)
-		}
-		ok := true
-		ts.mu.Lock()
-		ts.task.Verified = &ok
-		ts.mu.Unlock()
-	}
-	if err := fh.Sync(); err != nil {
-		return err
-	}
-	if err := fh.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(partPath, finalPath); err != nil {
-		return err
-	}
-	return nil
+	return e.finalizeFile(ts, fh, opts, partPath, finalPath)
 }
 
 func fileSHA256(path string) (string, error) {
@@ -431,6 +411,12 @@ func (e *Engine) downloadSegmented(ctx context.Context, ts *taskState, fh *os.Fi
 	n := len(ts.task.Segments)
 	url := ts.task.URL
 	total := ts.task.Total
+	sources := []string{url}
+	for _, m := range ts.task.Mirrors {
+		if m != "" && m != url {
+			sources = append(sources, m)
+		}
+	}
 	for i := range ts.task.Segments {
 		ts.task.Segments[i].worker = -1
 	}
@@ -483,7 +469,7 @@ func (e *Engine) downloadSegmented(ctx context.Context, ts *taskState, fh *os.Fi
 					return
 				}
 			}
-			err := e.downloadSegment(ctx2, ts, idx, url, total, fh, opts)
+			err := e.downloadSegment(ctx2, ts, idx, sources, total, fh, opts)
 			ts.mu.Lock()
 			ts.task.Segments[idx].worker = -1
 			ts.mu.Unlock()
@@ -627,14 +613,22 @@ func (e *Engine) stealSegment(ts *taskState, helper int) (int, bool) {
 	return len(ts.task.Segments) - 1, true
 }
 
-func (e *Engine) downloadSegment(ctx context.Context, ts *taskState, index int, url string, total int64, fh *os.File, opts Options) error {
+func (e *Engine) downloadSegment(ctx context.Context, ts *taskState, index int, sources []string, total int64, fh *os.File, opts Options) error {
+	if len(sources) == 0 {
+		return fmt.Errorf("no sources")
+	}
 	attempts := opts.Retries + 1
+	if attempts < len(sources) {
+		attempts = len(sources)
+	}
 	var lastErr error
 	for attempt := 0; attempt < attempts; attempt++ {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		err := e.segmentOnce(ctx, ts, index, url, total, fh)
+		src := sources[attempt%len(sources)]
+		primary := attempt%len(sources) == 0
+		err := e.segmentOnce(ctx, ts, index, src, total, fh, primary)
 		if err == nil {
 			if opts.VerifyResume {
 				e.recordSegmentHash(ts, index, fh)
@@ -661,7 +655,7 @@ func (e *Engine) downloadSegment(ctx context.Context, ts *taskState, index int, 
 	return lastErr
 }
 
-func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawURL string, total int64, fh *os.File) error {
+func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawURL string, total int64, fh *os.File, primary bool) error {
 	ts.mu.Lock()
 	seg := ts.task.Segments[index]
 	etag := ts.task.ETag
@@ -687,7 +681,7 @@ func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawU
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, seg.End))
 	req.Header.Set("Accept-Encoding", "identity")
 	applyHeaders(req, opts)
-	if seg.Done > 0 && etag != "" {
+	if primary && seg.Done > 0 && etag != "" {
 		req.Header.Set("If-Range", etag)
 	}
 	release := e.acquireHostSlot(req.URL.Host)
@@ -959,4 +953,63 @@ func (e *Engine) recordSegmentHash(ts *taskState, index int, fh *os.File) {
 	ts.mu.Lock()
 	ts.task.Segments[index].Hash = h
 	ts.mu.Unlock()
+}
+
+// startProgressTicker 启动进度事件与状态持久化节拍；返回停止函数（会等待 goroutine 退出）。
+func (e *Engine) startProgressTicker(ts *taskState) func() {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		tick := time.NewTicker(250 * time.Millisecond)
+		save := time.NewTicker(time.Second)
+		defer tick.Stop()
+		defer save.Stop()
+		var lastDone int64
+		lastAt := time.Now()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-tick.C:
+				ts.mu.Lock()
+				done := ts.done
+				total := ts.task.Total
+				ts.mu.Unlock()
+				now := time.Now()
+				speed := float64(done-lastDone) / now.Sub(lastAt).Seconds()
+				lastDone, lastAt = done, now
+				e.emitEvent(Event{Type: "progress", ID: ts.task.ID, Total: total, Done: done, Speed: speed})
+			case <-save.C:
+				e.saveState(ts)
+			}
+		}
+	}()
+	var once sync.Once
+	return func() { once.Do(func() { close(stop); wg.Wait() }) }
+}
+
+// finalizeFile 校验（可选）→ fsync → 关闭 → 原子改名。
+func (e *Engine) finalizeFile(ts *taskState, fh *os.File, opts Options, partPath, finalPath string) error {
+	if opts.SHA256 != "" {
+		got, herr := fileSHA256(partPath)
+		if herr != nil {
+			return herr
+		}
+		if !strings.EqualFold(got, opts.SHA256) {
+			return fmt.Errorf("sha256 mismatch: got %s want %s", got, opts.SHA256)
+		}
+		ok := true
+		ts.mu.Lock()
+		ts.task.Verified = &ok
+		ts.mu.Unlock()
+	}
+	if err := fh.Sync(); err != nil {
+		return err
+	}
+	if err := fh.Close(); err != nil {
+		return err
+	}
+	return os.Rename(partPath, finalPath)
 }

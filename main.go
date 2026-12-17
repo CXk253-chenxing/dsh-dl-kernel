@@ -90,6 +90,8 @@ func cmdFetch(args []string) int {
 	globalRate := fs.Int64("global-rate", 0, "global rate limit")
 	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
 	verifyResume := fs.Bool("verify-resume", false, "verify per-segment hashes on resume")
+	mirrorsFlag := mirrorFlag{}
+	fs.Var(&mirrorsFlag, "mirror", "mirror url (repeatable)")
 	// 允许 URL 写在选项前（Go flag 遇到首个非选项就停止解析，这里把首个位置参数挪到末尾）
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
@@ -102,6 +104,7 @@ func cmdFetch(args []string) int {
 		return 2
 	}
 	url := fs.Arg(0)
+	mirrors := []string(mirrorsFlag)
 
 	emit := func(ev engine.Event) {
 		if *asJSON {
@@ -123,27 +126,31 @@ func cmdFetch(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	t, err := eng.Add(url, engine.Options{
+	tasks, err := eng.AddAuto(ctx, url, engine.Options{
 		Connections: *conns, MinSegmentSize: *minSeg, SpeedLimit: *rate,
 		SHA256: *sha, Retries: *retries, Dir: *dir, Name: *name,
 		Proxy: *proxy, Headers: headers.Map(), UserAgent: *ua, Priority: *priority,
-		VerifyResume: *verifyResume,
+		VerifyResume: *verifyResume, Mirrors: mirrors,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
 		return 1
 	}
-	done, err := eng.Wait(ctx, t.ID)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "\n等待被中断:", err)
-		return 1
+	code := 0
+	for _, t := range tasks {
+		done, werr := eng.Wait(ctx, t.ID)
+		if werr != nil {
+			fmt.Fprintln(os.Stderr, "\n等待被中断:", werr)
+			return 1
+		}
+		if done.Status != engine.StatusCompleted {
+			fmt.Fprintf(os.Stderr, "\n失败: %s (%s)\n", done.Error, done.Status)
+			code = 1
+			continue
+		}
+		fmt.Fprintf(os.Stderr, "\n完成: %s/%s (%s)\n", done.Dir, done.Name, humanBytes(done.Total))
 	}
-	if done.Status != engine.StatusCompleted {
-		fmt.Fprintf(os.Stderr, "\n失败: %s (%s)\n", done.Error, done.Status)
-		return 1
-	}
-	fmt.Fprintf(os.Stderr, "\n完成: %s/%s (%s)\n", done.Dir, done.Name, humanBytes(done.Total))
-	return 0
+	return code
 }
 
 func defaultStateDir() string {
@@ -169,6 +176,12 @@ func humanBytes(n int64) string {
 }
 
 var _ = time.Second
+
+// mirrorFlag 支持重复的 --mirror。
+type mirrorFlag []string
+
+func (m *mirrorFlag) String() string     { return strings.Join(*m, ",") }
+func (m *mirrorFlag) Set(v string) error { *m = append(*m, v); return nil }
 
 // headerFlag 支持重复的 --header "Key: Value"。
 type headerFlag []string
@@ -251,11 +264,17 @@ func cmdServe(args []string) int {
 			if req.Options != nil {
 				opts = *req.Options
 			}
-			t, err := eng.Add(req.URL, opts)
+			addCtx, addCancel := context.WithTimeout(context.Background(), 60*time.Second)
+			tasks, err := eng.AddAuto(addCtx, req.URL, opts)
+			addCancel()
 			if err != nil {
 				write(map[string]any{"ev": "error", "message": err.Error()})
-			} else {
-				write(map[string]any{"ev": "added", "id": t.ID})
+			} else if len(tasks) > 0 {
+				ids := make([]string, 0, len(tasks))
+				for _, t := range tasks {
+					ids = append(ids, t.ID)
+				}
+				write(map[string]any{"ev": "added", "id": ids[0], "ids": ids})
 			}
 		case "pause":
 			if err := eng.Pause(req.ID); err != nil {

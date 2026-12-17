@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 )
 
@@ -37,9 +38,9 @@ type ProtocolStatus struct {
 var protocolCatalog = []ProtocolStatus{
 	{ProtocolHTTP, true, "HTTP/1.1 + HTTP/2（分片、续传、限速、校验）"},
 	{ProtocolHTTPS, true, "同 HTTP"},
-	{ProtocolFTP, false, "计划：M2"},
-	{ProtocolFTPS, false, "计划：M2"},
-	{ProtocolSFTP, false, "计划：M2"},
+	{ProtocolFTP, true, "FTP（单连接 + REST 续传）"},
+	{ProtocolFTPS, true, "FTP over explicit TLS"},
+	{ProtocolSFTP, true, "SFTP（ssh 密码或 ?key= 私钥）"},
 	{ProtocolMetalink, false, "计划：M2"},
 	{ProtocolHLS, false, "计划：M3"},
 	{ProtocolDASH, false, "计划：M3"},
@@ -133,6 +134,14 @@ func (e *Engine) ProbeURL(ctx context.Context, rawURL string, opts Options, clie
 		return e.probe(ctx, rawURL, opts, client)
 	case "":
 		return nil, fmt.Errorf("cannot detect protocol for %q", rawURL)
+	case ProtocolFTP, ProtocolFTPS, ProtocolSFTP:
+		// 元数据探测走各自的连接器（downloadFTP/downloadSFTP），这里只给出文件名
+		u, uerr := url.Parse(rawURL)
+		name := ""
+		if uerr == nil {
+			name = path.Base(u.Path)
+		}
+		return &probeInfo{Total: 0, SupportsRange: false, FileName: name}, nil
 	default:
 		return nil, &UnsupportedProtocolError{Protocol: proto}
 	}
