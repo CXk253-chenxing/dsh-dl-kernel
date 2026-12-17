@@ -2,6 +2,18 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M4：HLS / DASH
+
+- **HLS（`.m3u8`）**：主清单→选最高 BANDWIDTH 的变体；媒体清单解析 `EXT-X-MAP`（init）、
+  `EXT-X-KEY`（AES-128，IV 显式或按序号）、`EXT-X-BYTERANGE`（Range 请求）、`EXT-X-MEDIA-SEQUENCE`；
+  分片按连接数并发下载 → 解密 → 顺序拼接成单文件；`#EXT-X-ENDLIST`（VOD）；直播流暂不支持（明确报错）
+- **DASH（`.mpd`）**：选最高码率 Representation（优先 video）；`SegmentTemplate`
+  （`$Number$` / `$Number%0Nd$` / `$RepresentationID$` / `$Bandwidth$` / `initialization`）与 `SegmentList`、
+  `BaseURL` 继承、`mediaPresentationDuration` 推算段数；init + 分片并发 → 拼接
+- `Auto-detected`：`.m3u8` / `.mpd` URL 自动分派；任务 `protocol` 记录 hls/dash
+- 限制：直播流、`$Time$` 模板、A/V 多轨合并（DASH 只取一条 AdaptationSet）、DRM（Widevine 等）暂不支持
+- 测试：HLS 普通/主清单选最高码率/AES-128 解密、DASH SegmentTemplate —— 全部通过
+
 ## M2：多源镜像 / Metalink / FTP / SFTP
 
 - **多源镜像**（`Options.Mirrors` / `--mirror` / `mirrors`）：镜像先探测，只接受「支持 Range 且总长一致」的；

@@ -269,6 +269,10 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		return e.downloadFTP(ctx, ts, opts)
 	case ProtocolSFTP:
 		return e.downloadSFTP(ctx, ts, opts)
+	case ProtocolHLS:
+		return e.downloadHLS(ctx, ts, opts)
+	case ProtocolDASH:
+		return e.downloadDASH(ctx, ts, opts)
 	}
 
 	client := e.clientFor(opts)

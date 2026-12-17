@@ -310,17 +310,16 @@ func (e *Engine) run(ts *taskState, ctx context.Context, cancel context.CancelFu
 	id, status, errText := ts.task.ID, ts.task.Status, ts.task.Error
 	cleanup := status == StatusFailed && ts.task.Options.CleanupOnFailure
 	cleanupPath := filepath.Join(ts.task.Dir, ts.task.Name+".part")
-	ts.started = false
-	close(doneCh)
-	ts.mu.Unlock()
 	if cleanup {
+		// 在 close(doneCh) 之前清理，避免 Wait 返回后还看得到 .part 的竞态
 		_ = os.Remove(cleanupPath)
-		ts.mu.Lock()
 		ts.task.Segments = nil
 		ts.task.Downloaded = 0
 		ts.done = 0
-		ts.mu.Unlock()
 	}
+	ts.started = false
+	close(doneCh)
+	ts.mu.Unlock()
 	e.saveState(ts)
 	e.emitEvent(Event{Type: "state", ID: id, Status: status, Error: errText})
 	go e.schedule()

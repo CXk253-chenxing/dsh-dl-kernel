@@ -42,8 +42,8 @@ var protocolCatalog = []ProtocolStatus{
 	{ProtocolFTPS, true, "FTP over explicit TLS"},
 	{ProtocolSFTP, true, "SFTP（ssh 密码或 ?key= 私钥）"},
 	{ProtocolMetalink, false, "计划：M2"},
-	{ProtocolHLS, false, "计划：M3"},
-	{ProtocolDASH, false, "计划：M3"},
+	{ProtocolHLS, true, "HLS VOD（m3u8，AES-128，分片并发+拼接）"},
+	{ProtocolDASH, true, "DASH VOD（mpd，SegmentTemplate/SegmentList）"},
 	{ProtocolTorrent, false, "计划：M4"},
 	{ProtocolMagnet, false, "计划：M4"},
 	{ProtocolED2K, false, "计划：P2"},
@@ -134,6 +134,13 @@ func (e *Engine) ProbeURL(ctx context.Context, rawURL string, opts Options, clie
 		return e.probe(ctx, rawURL, opts, client)
 	case "":
 		return nil, fmt.Errorf("cannot detect protocol for %q", rawURL)
+	case ProtocolHLS, ProtocolDASH:
+		u, uerr := url.Parse(rawURL)
+		nm := ""
+		if uerr == nil {
+			nm = path.Base(u.Path)
+		}
+		return &probeInfo{FileName: nm}, nil
 	case ProtocolFTP, ProtocolFTPS, ProtocolSFTP:
 		// 元数据探测走各自的连接器（downloadFTP/downloadSFTP），这里只给出文件名
 		u, uerr := url.Parse(rawURL)
