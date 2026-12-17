@@ -43,7 +43,12 @@ func usage() {
   --global-rate <n>    全局限速（字节/秒，默认 0）
   --host-limit <n>     每主机连接上限（默认 16）
   --resume             启动时自动恢复暂停的任务（serve）
-  --verify-resume      续传时按段 SHA-256 校验已下载数据`)
+  --verify-resume      续传时按段 SHA-256 校验已下载数据
+  --checksum <值>      校验：裸 hex / algo:hex / SRI（md5/sha1/sha256/sha512）
+  --timeout <毫秒>     单任务超时
+  --cleanup-on-failure 失败时删除 .part
+  --mirror-auto        按 --mirror-prefix 生成镜像候选
+  --mirror-prefix <前缀> 自动镜像前缀（可重复）`)
 }
 
 func main() {
@@ -92,6 +97,12 @@ func cmdFetch(args []string) int {
 	verifyResume := fs.Bool("verify-resume", false, "verify per-segment hashes on resume")
 	mirrorsFlag := mirrorFlag{}
 	fs.Var(&mirrorsFlag, "mirror", "mirror url (repeatable)")
+	checksum := fs.String("checksum", "", "checksum: bare hex / algo:hex / SRI (md5,sha1,sha256,sha512)")
+	timeoutMs := fs.Int64("timeout", 0, "per-task timeout in ms")
+	cleanup := fs.Bool("cleanup-on-failure", false, "delete .part on failure")
+	autoMirror := fs.Bool("mirror-auto", false, "auto-generate mirror candidates from --mirror-prefix")
+	prefixFlag := mirrorFlag{}
+	fs.Var(&prefixFlag, "mirror-prefix", "mirror prefix for --mirror-auto (repeatable)")
 	// 允许 URL 写在选项前（Go flag 遇到首个非选项就停止解析，这里把首个位置参数挪到末尾）
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
@@ -122,6 +133,7 @@ func cmdFetch(args []string) int {
 	}
 	eng := engine.NewWithConfig(*stateDir, engine.Config{
 		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
+		MirrorPrefixes: []string(prefixFlag),
 	}, emit)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -131,6 +143,7 @@ func cmdFetch(args []string) int {
 		SHA256: *sha, Retries: *retries, Dir: *dir, Name: *name,
 		Proxy: *proxy, Headers: headers.Map(), UserAgent: *ua, Priority: *priority,
 		VerifyResume: *verifyResume, Mirrors: mirrors,
+		Checksum: *checksum, TimeoutMs: *timeoutMs, CleanupOnFailure: *cleanup, AutoMirror: *autoMirror,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
@@ -212,6 +225,7 @@ type rpcRequest struct {
 	Op      string          `json:"op"`
 	ID      string          `json:"id,omitempty"`
 	URL     string          `json:"url,omitempty"`
+	URLs    []string        `json:"urls,omitempty"`
 	Rate    int64           `json:"rate,omitempty"`
 	Options *engine.Options `json:"options,omitempty"`
 }
@@ -223,6 +237,8 @@ func cmdServe(args []string) int {
 	globalRate := fs.Int64("global-rate", 0, "global rate limit")
 	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
 	resume := fs.Bool("resume", false, "resume paused tasks on start")
+	servePrefixes := mirrorFlag{}
+	fs.Var(&servePrefixes, "mirror-prefix", "mirror prefix for autoMirror (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -240,6 +256,7 @@ func cmdServe(args []string) int {
 
 	eng := engine.NewWithConfig(*stateDir, engine.Config{
 		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
+		MirrorPrefixes: []string(servePrefixes),
 	}, func(ev engine.Event) { write(ev) })
 
 	if *resume {
@@ -264,17 +281,45 @@ func cmdServe(args []string) int {
 			if req.Options != nil {
 				opts = *req.Options
 			}
-			addCtx, addCancel := context.WithTimeout(context.Background(), 60*time.Second)
-			tasks, err := eng.AddAuto(addCtx, req.URL, opts)
-			addCancel()
-			if err != nil {
-				write(map[string]any{"ev": "error", "message": err.Error()})
-			} else if len(tasks) > 0 {
-				ids := make([]string, 0, len(tasks))
+			urls := append([]string{}, req.URLs...)
+			if req.URL != "" {
+				urls = append(urls, req.URL)
+			}
+			if len(urls) == 0 {
+				write(map[string]any{"ev": "error", "message": "missing url"})
+				continue
+			}
+			addCtx, addCancel := context.WithTimeout(context.Background(), 90*time.Second)
+			ids := make([]string, 0)
+			var lastErr error
+			for _, u := range urls {
+				tasks, err := eng.AddAuto(addCtx, u, opts)
+				if err != nil {
+					lastErr = err
+					continue
+				}
 				for _, t := range tasks {
 					ids = append(ids, t.ID)
 				}
+			}
+			addCancel()
+			if len(ids) == 0 {
+				msg := "add failed"
+				if lastErr != nil {
+					msg = lastErr.Error()
+				}
+				write(map[string]any{"ev": "error", "message": msg})
+			} else {
 				write(map[string]any{"ev": "added", "id": ids[0], "ids": ids})
+			}
+			if lastErr != nil {
+				write(map[string]any{"ev": "error", "message": lastErr.Error()})
+			}
+		case "retry":
+			if err := eng.Retry(req.ID); err != nil {
+				write(map[string]any{"ev": "error", "message": err.Error()})
+			} else {
+				write(map[string]any{"ev": "ok", "op": "retry", "id": req.ID})
 			}
 		case "pause":
 			if err := eng.Pause(req.ID); err != nil {

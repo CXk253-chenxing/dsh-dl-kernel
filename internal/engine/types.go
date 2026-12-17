@@ -16,19 +16,23 @@ const (
 
 // Options 是创建任务时的参数（后续可通过 Patch 修改部分字段）。
 type Options struct {
-	Connections    int               `json:"connections"`
-	MinSegmentSize int64             `json:"minSegmentSize"`
-	SpeedLimit     int64             `json:"speedLimit"` // 字节/秒，0 不限
-	SHA256         string            `json:"sha256,omitempty"`
-	Retries        int               `json:"retries"`
-	Dir            string            `json:"dir"`
-	Name           string            `json:"name,omitempty"`
-	Headers        map[string]string `json:"headers,omitempty"`
-	Proxy          string            `json:"proxy,omitempty"`
-	UserAgent      string            `json:"userAgent,omitempty"`
-	Priority       int               `json:"priority,omitempty"`
-	VerifyResume   bool              `json:"verifyResume,omitempty"`
-	Mirrors        []string          `json:"mirrors,omitempty"`
+	Connections      int               `json:"connections"`
+	MinSegmentSize   int64             `json:"minSegmentSize"`
+	SpeedLimit       int64             `json:"speedLimit"` // 字节/秒，0 不限
+	SHA256           string            `json:"sha256,omitempty"`
+	Retries          int               `json:"retries"`
+	Dir              string            `json:"dir"`
+	Name             string            `json:"name,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
+	Proxy            string            `json:"proxy,omitempty"`
+	UserAgent        string            `json:"userAgent,omitempty"`
+	Priority         int               `json:"priority,omitempty"`
+	VerifyResume     bool              `json:"verifyResume,omitempty"`
+	Mirrors          []string          `json:"mirrors,omitempty"`
+	Checksum         string            `json:"checksum,omitempty"`  // 裸 hex / algo:hex / SRI（md5.sha1/sha256/sha512）
+	TimeoutMs        int64             `json:"timeoutMs,omitempty"` // 单任务超时
+	CleanupOnFailure bool              `json:"cleanupOnFailure,omitempty"`
+	AutoMirror       bool              `json:"autoMirror,omitempty"`
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。

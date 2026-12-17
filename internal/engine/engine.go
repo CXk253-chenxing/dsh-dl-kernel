@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -16,20 +17,22 @@ import (
 
 // Config 是引擎级配置（M1）。
 type Config struct {
-	MaxConcurrent int   // 同时下载的任务数；<=0 表示不限制
-	GlobalRate    int64 // 全局限速（字节/秒），0 不限
-	HostLimit     int   // 每个 host 的最大连接数，<=0 用默认 16
+	MaxConcurrent  int      // 同时下载的任务数；<=0 表示不限制
+	GlobalRate     int64    // 全局限速（字节/秒），0 不限
+	HostLimit      int      // 每个 host 的最大连接数，<=0 用默认 16
+	MirrorPrefixes []string // AutoMirror 的镜像前缀（如 https://gh-proxy.com/）
 }
 
 // Engine 是内核的入口：管理任务、事件与状态目录。
 type Engine struct {
-	mu            sync.Mutex
-	tasks         map[string]*taskState
-	stateDir      string
-	emit          func(Event)
-	globalLim     *Limiter
-	maxConcurrent int
-	hostLimit     int
+	mu             sync.Mutex
+	tasks          map[string]*taskState
+	stateDir       string
+	emit           func(Event)
+	globalLim      *Limiter
+	maxConcurrent  int
+	hostLimit      int
+	mirrorPrefixes []string
 
 	hostSemMu sync.Mutex
 	hostSems  map[string]chan struct{}
@@ -61,7 +64,7 @@ func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 		emit = func(Event) {}
 	}
 	e := &Engine{tasks: map[string]*taskState{}, stateDir: stateDir, emit: emit,
-		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit}
+		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit, mirrorPrefixes: cfg.MirrorPrefixes}
 	if e.hostLimit <= 0 {
 		e.hostLimit = 16
 	}
@@ -245,7 +248,13 @@ func (e *Engine) startTask(ts *taskState) {
 	ts.started = true
 	doneCh := make(chan struct{})
 	ts.doneCh = doneCh
-	ctx, cancel := context.WithCancel(context.Background())
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if ms := ts.task.Options.TimeoutMs; ms > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), time.Duration(ms)*time.Millisecond)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
 	ts.cancel = cancel
 	ts.task.Status = StatusDownloading
 	if ts.task.StartedAt == nil {
@@ -276,6 +285,9 @@ func (e *Engine) run(ts *taskState, ctx context.Context, cancel context.CancelFu
 	e.saveState(ts)
 
 	err := e.download(ctx, ts)
+	if err != nil && errors.Is(err, context.DeadlineExceeded) {
+		err = fmt.Errorf("timeout after %dms", ts.task.Options.TimeoutMs)
+	}
 
 	ts.mu.Lock()
 	cancel()
@@ -296,9 +308,19 @@ func (e *Engine) run(ts *taskState, ctx context.Context, cancel context.CancelFu
 		ts.task.CompletedAt = &finished
 	}
 	id, status, errText := ts.task.ID, ts.task.Status, ts.task.Error
+	cleanup := status == StatusFailed && ts.task.Options.CleanupOnFailure
+	cleanupPath := filepath.Join(ts.task.Dir, ts.task.Name+".part")
 	ts.started = false
 	close(doneCh)
 	ts.mu.Unlock()
+	if cleanup {
+		_ = os.Remove(cleanupPath)
+		ts.mu.Lock()
+		ts.task.Segments = nil
+		ts.task.Downloaded = 0
+		ts.done = 0
+		ts.mu.Unlock()
+	}
 	e.saveState(ts)
 	e.emitEvent(Event{Type: "state", ID: id, Status: status, Error: errText})
 	go e.schedule()
@@ -430,4 +452,31 @@ func (e *Engine) ListViews() []TaskView {
 		ts.mu.Unlock()
 	}
 	return out
+}
+
+// Retry 把 failed/canceled/paused 的任务重新排队（清空错误）。
+func (e *Engine) Retry(id string) error {
+	ts := e.get(id)
+	if ts == nil {
+		return fmt.Errorf("task %s not found", id)
+	}
+	ts.mu.Lock()
+	switch ts.task.Status {
+	case StatusFailed, StatusCanceled, StatusPaused, StatusQueued:
+	default:
+		st := ts.task.Status
+		ts.mu.Unlock()
+		return fmt.Errorf("task %s status is %s", id, st)
+	}
+	ts.task.Status = StatusQueued
+	ts.task.Error = ""
+	ts.paused = false
+	ts.canceled = false
+	ts.mu.Unlock()
+	if e.maxConcurrent > 0 {
+		e.schedule()
+	} else {
+		e.startTask(ts)
+	}
+	return nil
 }

@@ -294,9 +294,15 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		}
 	}
 
-	// 多源镜像：只保留「支持 Range 且总长一致」的
-	mirrors := make([]string, 0, len(opts.Mirrors))
-	for _, m := range opts.Mirrors {
+	// 多源镜像：只保留「支持 Range 且总长一致」的；AutoMirror 时按前缀生成候选
+	candidates := append([]string{}, opts.Mirrors...)
+	if opts.AutoMirror {
+		for _, prefix := range e.mirrorPrefixes {
+			candidates = append(candidates, strings.TrimRight(prefix, "/")+"/"+primaryURL)
+		}
+	}
+	mirrors := make([]string, 0, len(candidates))
+	for _, m := range candidates {
 		m = strings.TrimSpace(m)
 		if m == "" || m == primaryURL {
 			continue
@@ -992,13 +998,17 @@ func (e *Engine) startProgressTicker(ts *taskState) func() {
 
 // finalizeFile 校验（可选）→ fsync → 关闭 → 原子改名。
 func (e *Engine) finalizeFile(ts *taskState, fh *os.File, opts Options, partPath, finalPath string) error {
-	if opts.SHA256 != "" {
-		got, herr := fileSHA256(partPath)
-		if herr != nil {
-			return herr
+	rawChecksum := strings.TrimSpace(opts.Checksum)
+	if rawChecksum == "" && opts.SHA256 != "" {
+		rawChecksum = "sha256:" + opts.SHA256
+	}
+	if rawChecksum != "" {
+		spec, perr := parseChecksum(rawChecksum)
+		if perr != nil {
+			return perr
 		}
-		if !strings.EqualFold(got, opts.SHA256) {
-			return fmt.Errorf("sha256 mismatch: got %s want %s", got, opts.SHA256)
+		if verr := verifyChecksum(partPath, spec); verr != nil {
+			return verr
 		}
 		ok := true
 		ts.mu.Lock()
