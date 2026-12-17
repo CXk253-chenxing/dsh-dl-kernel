@@ -1,0 +1,70 @@
+package engine
+
+import "time"
+
+// Status 是任务生命周期状态。
+type Status string
+
+const (
+	StatusQueued      Status = "queued"
+	StatusDownloading Status = "downloading"
+	StatusPaused      Status = "paused"
+	StatusCompleted   Status = "completed"
+	StatusFailed      Status = "failed"
+	StatusCanceled    Status = "canceled"
+)
+
+// Options 是创建任务时的参数（后续可通过 Patch 修改部分字段）。
+type Options struct {
+	Connections    int    `json:"connections"`
+	MinSegmentSize int64  `json:"minSegmentSize"`
+	SpeedLimit     int64  `json:"speedLimit"` // 字节/秒，0 不限
+	SHA256         string `json:"sha256,omitempty"`
+	Retries        int    `json:"retries"`
+	Dir            string `json:"dir"`
+	Name           string `json:"name,omitempty"`
+}
+
+// Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。
+type Segment struct {
+	Begin    int64 `json:"begin"`
+	End      int64 `json:"end"`
+	Done     int64 `json:"done"`
+	Complete bool  `json:"complete"`
+}
+
+// Task 是一个下载任务的全部持久化状态。
+// 运行期字段（如速度）不在这里，见 Event / Snapshot。
+type Task struct {
+	ID            string     `json:"id"`
+	URL           string     `json:"url"`
+	Mirrors       []string   `json:"mirrors,omitempty"`
+	Dir           string     `json:"dir"`
+	Name          string     `json:"name"`
+	Total         int64      `json:"total"`
+	ETag          string     `json:"etag,omitempty"`
+	LastModified  string     `json:"lastModified,omitempty"`
+	SupportsRange bool       `json:"supportsRange"`
+	Segments      []Segment  `json:"segments,omitempty"`
+	Status        Status     `json:"status"`
+	Error         string     `json:"error,omitempty"`
+	SHA256        string     `json:"sha256,omitempty"`
+	Verified      *bool      `json:"verified,omitempty"`
+	Options       Options    `json:"options"`
+	CreatedAt     time.Time  `json:"createdAt"`
+	StartedAt     *time.Time `json:"startedAt,omitempty"`
+	CompletedAt   *time.Time `json:"completedAt,omitempty"`
+}
+
+// Event 是内核推给外层的结构化事件（NDJSON 一行一条）。
+type Event struct {
+	Type      string  `json:"ev"` // progress | state | log | done
+	ID        string  `json:"id"`
+	Status    Status  `json:"status,omitempty"`
+	Total     int64   `json:"total,omitempty"`
+	Done      int64   `json:"done,omitempty"`
+	Speed     float64 `json:"speed,omitempty"`
+	Error     string  `json:"error,omitempty"`
+	ElapsedMs int64   `json:"elapsedMs,omitempty"`
+	Message   string  `json:"message,omitempty"`
+}
