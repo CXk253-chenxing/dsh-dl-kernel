@@ -41,7 +41,7 @@ var protocolCatalog = []ProtocolStatus{
 	{ProtocolFTP, true, "FTP（单连接 + REST 续传）"},
 	{ProtocolFTPS, true, "FTP over explicit TLS"},
 	{ProtocolSFTP, true, "SFTP（ssh 密码或 ?key= 私钥）"},
-	{ProtocolMetalink, false, "计划：M2"},
+	{ProtocolMetalink, true, "Metalink 4（.meta4：镜像 + 校验）"},
 	{ProtocolHLS, true, "HLS VOD（m3u8，AES-128，分片并发+拼接）"},
 	{ProtocolDASH, true, "DASH VOD（mpd，SegmentTemplate/SegmentList）"},
 	{ProtocolTorrent, true, "BitTorrent .torrent（anacrolix/torrent）"},
