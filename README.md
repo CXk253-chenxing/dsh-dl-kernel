@@ -2,6 +2,17 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M1 已完成（在 M0 之上）
+
+- **慢启动**：1 个连接起步，收到首批数据即翻倍（1→2→4→8→16），上限 = 连接数 / 每主机连接数
+- **工作窃取**：空闲 worker 会从「预计还需 > 3s」的最慢连接手里抢走一半剩余区间（≥512KiB）
+- **每主机连接上限**（默认 16，跨任务共享半信号量）；收到 **429** 后暂停扩张 10s 并按 `Retry-After` 退避
+- **队列**：`Config.MaxConcurrent` 限制同时下载数；`Options.Priority` 数字大优先（同优先级先来先跑）
+- **代理** `Options.Proxy` / `--proxy`；**自定义请求头 / Cookie** `Options.Headers` / `--header`；`--user-agent`
+- **全局限速** `--global-rate`；任务级 `--rate`
+- **`serve` 模式**：NDJSON over stdio —— `add / pause / resume / cancel / list / limit / shutdown`，事件 `progress / state / added / ok / error`；`--resume` 启动时自动恢复
+- 每任务 HTTP 客户端按代理配置隔离；连接槽位跨任务共享
+
 ## M0 已完成
 
 - HTTP(S) 多连接分片下载（Range；片数 ≤ 连接数；最小片 1 MiB，可调）
@@ -13,6 +24,20 @@
 - 单流回退（服务器不支持 Range 时）
 - 失败分片重试（指数退避 + `Retry-After`）
 - CLI：`dsh-dl fetch <url> [--dir --name --conn --min-seg --rate --sha256 --retries --json]`
+
+## serve 模式（插件接入用）
+
+```bash
+./dsh-dl serve --state ~/.dsh/dsh-dl --max-concurrent 3 --global-rate 0
+# stdin 一行一条命令：
+{"op":"add","url":"https://x/y","options":{"dir":"/tmp","name":"y","connections":16}}
+{"op":"pause","id":"dl_..."} / {"op":"resume","id":"..."} / {"op":"cancel","id":"..."}
+{"op":"list"} / {"op":"limit","rate":1048576} / {"op":"shutdown"}
+# stdout 一行一条事件：
+{"ev":"added","id":"dl_..."}
+{"ev":"progress","id":"dl_...","total":...,"done":...,"speed":...}
+{"ev":"state","id":"dl_...","status":"completed"}
+```
 
 ## 用法
 
@@ -28,10 +53,13 @@ go build -o dsh-dl .
 
 | 内核 | 耗时 | 速率 |
 |---|---|---|
-| 本内核（min-seg 1 MiB） | 1.12s | 7.51 MB/s |
-| 本内核（min-seg 512 KiB） | 0.87s | 9.61 MB/s |
-| aria2c `-x16 -s16 -k1M` | 0.69s | 12.21 MB/s |
 | Node 旧引擎（128×64 KiB 片） | 1.34–1.63s | 5.1–6.1 MB/s |
+| Go 内核 M0（无慢启动，16 conn / 512K 片） | 0.87–1.12s | 7.5–9.6 MB/s |
+| Go 内核 M1（慢启动+窃取，16 conn / 512K 片） | 1.22s | 6.90 MB/s |
+| aria2c `-x16 -s16 -k1M`（与上面同一时段） | 1.07s | 7.84 MB/s |
+
+> 网络波动大（CDN 会突发/限流），数字是同一时段两两对比看的：M1 已经逼近 aria2（~88%）。
+> 小文件下慢启动有启动开销，后续可加「首包快则直接拉满」的启发式。
 
 （aria2 的 `-k512K` 那次 0.04s 是异常值，忽略。）
 

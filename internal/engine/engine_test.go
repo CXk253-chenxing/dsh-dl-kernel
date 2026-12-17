@@ -220,3 +220,110 @@ func TestPauseResume(t *testing.T) {
 }
 
 var _ atomic.Int64
+
+func TestCustomHeadersReachServer(t *testing.T) {
+	payload := makePayload(64 << 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test") != "1" || r.Header.Get("Cookie") != "a=b" || r.Header.Get("User-Agent") != "custom-ua" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		http.ServeContent(w, r, "f.bin", time.Time{}, strings.NewReader(string(payload)))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	eng := New(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	task, err := eng.Add(srv.URL+"/f.bin", Options{
+		Connections: 2, MinSegmentSize: 16 << 10, Dir: dir, Retries: 1,
+		Headers: map[string]string{"X-Test": "1", "Cookie": "a=b"}, UserAgent: "custom-ua",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+}
+
+func TestQueueConcurrencyAndPriority(t *testing.T) {
+	payload := makePayload(64 << 10)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(150 * time.Millisecond)
+		http.ServeContent(w, r, "f.bin", time.Time{}, strings.NewReader(string(payload)))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	eng := NewWithConfig(t.TempDir(), Config{MaxConcurrent: 1}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	mk := func(name string, prio int) *Task {
+		tk, err := eng.Add(srv.URL+"/"+name, Options{Connections: 1, MinSegmentSize: 16 << 10, Dir: dir, Name: name, Priority: prio, Retries: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	t0 := mk("a.bin", 0)
+	t1 := mk("b.bin", 0)
+	t2 := mk("c.bin", 5)
+
+	// 立即检查：只应有 1 个在跑，其余 queued
+	time.Sleep(20 * time.Millisecond)
+	running, queued := 0, 0
+	for _, tk := range eng.List() {
+		switch tk.Status {
+		case StatusDownloading:
+			running++
+		case StatusQueued:
+			queued++
+		}
+	}
+	if running != 1 || queued != 2 {
+		t.Fatalf("running=%d queued=%d", running, queued)
+	}
+	for _, id := range []string{t0.ID, t1.ID, t2.ID} {
+		if _, err := eng.Wait(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	list := eng.List()
+	byID := map[string]Task{}
+	for _, tk := range list {
+		byID[tk.ID] = tk
+	}
+	if byID[t2.ID].StartedAt == nil || byID[t1.ID].StartedAt == nil {
+		t.Fatal("missing StartedAt")
+	}
+	if byID[t2.ID].StartedAt.After(*byID[t1.ID].StartedAt) {
+		t.Fatalf("priority task should start before normal task")
+	}
+}
+
+func TestStealSegment(t *testing.T) {
+	ts := &taskState{task: Task{Segments: []Segment{{
+		Begin: 0, End: 100<<20 - 1, Done: 10 << 20,
+		worker: 1, startedAt: time.Now().Add(-10 * time.Second),
+	}}}}
+	e := &Engine{hostLimit: 16, hostSems: map[string]chan struct{}{}}
+	idx, ok := e.stealSegment(ts, 2)
+	if !ok {
+		t.Fatal("expected steal")
+	}
+	if len(ts.task.Segments) != 2 {
+		t.Fatalf("want 2 segments, got %d", len(ts.task.Segments))
+	}
+	helper := ts.task.Segments[idx]
+	victim := ts.task.Segments[0]
+	if victim.End >= 100<<20-1 {
+		t.Fatal("victim end should shrink")
+	}
+	if helper.Begin != victim.End+1 || helper.End != 100<<20-1 {
+		t.Fatalf("helper range wrong: %+v victim=%+v", helper, victim)
+	}
+}

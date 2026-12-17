@@ -16,13 +16,17 @@ const (
 
 // Options 是创建任务时的参数（后续可通过 Patch 修改部分字段）。
 type Options struct {
-	Connections    int    `json:"connections"`
-	MinSegmentSize int64  `json:"minSegmentSize"`
-	SpeedLimit     int64  `json:"speedLimit"` // 字节/秒，0 不限
-	SHA256         string `json:"sha256,omitempty"`
-	Retries        int    `json:"retries"`
-	Dir            string `json:"dir"`
-	Name           string `json:"name,omitempty"`
+	Connections    int               `json:"connections"`
+	MinSegmentSize int64             `json:"minSegmentSize"`
+	SpeedLimit     int64             `json:"speedLimit"` // 字节/秒，0 不限
+	SHA256         string            `json:"sha256,omitempty"`
+	Retries        int               `json:"retries"`
+	Dir            string            `json:"dir"`
+	Name           string            `json:"name,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	Proxy          string            `json:"proxy,omitempty"`
+	UserAgent      string            `json:"userAgent,omitempty"`
+	Priority       int               `json:"priority,omitempty"`
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。
@@ -31,7 +35,18 @@ type Segment struct {
 	End      int64 `json:"end"`
 	Done     int64 `json:"done"`
 	Complete bool  `json:"complete"`
+
+	// 运行期字段（不持久化）
+	worker    int       `json:"-"`
+	startedAt time.Time `json:"-"`
+	startDone int64     `json:"-"`
 }
+
+// SegmentTotal 返回该段总字节数。
+func (s *Segment) SegmentTotal() int64 { return s.End - s.Begin + 1 }
+
+// Remain 返回该段剩余字节数。
+func (s *Segment) Remain() int64 { return s.End - (s.Begin + s.Done) + 1 }
 
 // Task 是一个下载任务的全部持久化状态。
 // 运行期字段（如速度）不在这里，见 Event / Snapshot。

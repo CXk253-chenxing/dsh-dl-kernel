@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -30,6 +31,45 @@ var httpClient = &http.Client{
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	},
+}
+
+const (
+	stealThresholdSeconds = 3.0
+	stealMinChunk         = int64(512 << 10)
+	stealMinElapsed       = 2 * time.Second
+)
+
+// clientFor 为任务构造 HTTP 客户端（支持代理）；无代理时复用全局客户端。
+func (e *Engine) clientFor(opts Options) *http.Client {
+	if opts.Proxy == "" {
+		return httpClient
+	}
+	u, err := url.Parse(opts.Proxy)
+	if err != nil {
+		return httpClient
+	}
+	if tr, ok := httpClient.Transport.(*http.Transport); ok {
+		clone := tr.Clone()
+		clone.Proxy = http.ProxyURL(u)
+		return &http.Client{Transport: clone}
+	}
+	return httpClient
+}
+
+// applyHeaders 把任务级请求头/UA 应用到请求上；Range / If-Range / Accept-Encoding 由内核控制。
+func applyHeaders(req *http.Request, opts Options) {
+	ua := opts.UserAgent
+	if ua == "" {
+		ua = userAgent
+	}
+	req.Header.Set("User-Agent", ua)
+	for k, v := range opts.Headers {
+		lk := strings.ToLower(k)
+		if lk == "range" || lk == "if-range" || lk == "accept-encoding" {
+			continue
+		}
+		req.Header.Set(k, v)
+	}
 }
 
 type probeInfo struct {
@@ -102,15 +142,15 @@ func backoff(attempt int) time.Duration {
 
 // ---- probe ----
 
-func (e *Engine) probe(ctx context.Context, rawURL string) (*probeInfo, error) {
+func (e *Engine) probe(ctx context.Context, rawURL string, opts Options, client *http.Client) (*probeInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Range", "bytes=0-0")
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := httpClient.Do(req)
+	applyHeaders(req, opts)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -224,7 +264,11 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	opts := t.Options
 	ts.mu.Unlock()
 
-	info, err := e.probe(ctx, t.URL)
+	client := e.clientFor(opts)
+	ts.mu.Lock()
+	ts.client = client
+	ts.mu.Unlock()
+	info, err := e.probe(ctx, t.URL, opts, client)
 	if err != nil {
 		return err
 	}
@@ -377,71 +421,200 @@ func (e *Engine) downloadSegmented(ctx context.Context, ts *taskState, fh *os.Fi
 	n := len(ts.task.Segments)
 	url := ts.task.URL
 	total := ts.task.Total
+	for i := range ts.task.Segments {
+		ts.task.Segments[i].worker = -1
+	}
 	ts.mu.Unlock()
+	if n == 0 {
+		return nil
+	}
 
 	ctx2, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	expCh := make(chan struct{}, 1)
+	ts.mu.Lock()
+	ts.expand = expCh
+	ts.mu.Unlock()
+
 	var mu sync.Mutex
 	var firstErr error
-	var next int64 = -1
+	fail := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
+
+	target := opts.Connections
+	if target < 1 {
+		target = 1
+	}
+	if e.hostLimit > 0 && target > e.hostLimit {
+		target = e.hostLimit
+	}
+
+	var workerSeq int64
 	var wg sync.WaitGroup
 
-	workers := opts.Connections
-	if workers > n {
-		workers = n
-	}
-	if workers < 1 {
-		workers = 1
-	}
-	for w := 0; w < workers; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for {
-				i := int(atomic.AddInt64(&next, 1))
-				if i >= n {
-					return
-				}
-				if ctx2.Err() != nil {
-					return
-				}
-				ts.mu.Lock()
-				done := ts.task.Segments[i].Complete || ts.task.Segments[i].Done >= ts.task.Segments[i].End-ts.task.Segments[i].Begin+1
-				ts.mu.Unlock()
-				if done {
-					continue
-				}
-				if err := e.downloadSegment(ctx2, ts, i, url, total, fh, opts); err != nil {
-					mu.Lock()
-					if firstErr == nil {
-						firstErr = err
-						cancel()
-					}
-					mu.Unlock()
+	worker := func() {
+		defer wg.Done()
+		id := int(atomic.AddInt64(&workerSeq, 1))
+		for {
+			if ctx2.Err() != nil {
+				return
+			}
+			idx, ok := e.claimSegment(ts, id)
+			if !ok {
+				idx, ok = e.stealSegment(ts, id)
+				if !ok {
 					return
 				}
 			}
-		}()
+			err := e.downloadSegment(ctx2, ts, idx, url, total, fh, opts)
+			ts.mu.Lock()
+			ts.task.Segments[idx].worker = -1
+			ts.mu.Unlock()
+			if err != nil {
+				if ctx2.Err() != nil {
+					return
+				}
+				fail(err)
+				return
+			}
+		}
 	}
+
+	// 慢启动：1 个起步，每 750ms 翻倍，上限 target；429 后暂停扩张 10s。
+	var launched int32
+	spawn := func() {
+		atomic.AddInt32(&launched, 1)
+		wg.Add(1)
+		go worker()
+	}
+	spawn()
+	stopExpand := make(chan struct{})
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx2.Done():
+				return
+			case <-stopExpand:
+				return
+			case <-expCh:
+			case <-ticker.C:
+			}
+			cur := int(atomic.LoadInt32(&launched))
+			if cur >= target {
+				return
+			}
+			ts.mu.Lock()
+			until := ts.expandUntil
+			ts.mu.Unlock()
+			if time.Now().Before(until) {
+				continue
+			}
+			batch := cur
+			if batch < 1 {
+				batch = 1
+			}
+			if cur+batch > target {
+				batch = target - cur
+			}
+			for i := 0; i < batch; i++ {
+				spawn()
+			}
+		}
+	}()
+
 	wg.Wait()
-	if firstErr != nil {
-		return firstErr
-	}
+	close(stopExpand)
+
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	// 确认所有段都完成
+	mu.Lock()
+	ferr := firstErr
+	mu.Unlock()
+	if ferr != nil {
+		return ferr
+	}
+
 	ts.mu.Lock()
+	defer ts.mu.Unlock()
 	for i := range ts.task.Segments {
-		s := &ts.task.Segments[i]
-		if !s.Complete && s.Done < s.End-s.Begin+1 {
-			ts.mu.Unlock()
+		seg := &ts.task.Segments[i]
+		if !seg.Complete && seg.Done < seg.SegmentTotal() {
 			return retryable("segment %d incomplete", i)
 		}
 	}
-	ts.mu.Unlock()
 	return nil
+}
+
+// claimSegment 领取一个尚未被任何 worker 认领的分片。
+func (e *Engine) claimSegment(ts *taskState, id int) (int, bool) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	for i := range ts.task.Segments {
+		seg := &ts.task.Segments[i]
+		if seg.Complete || seg.worker >= 0 || seg.Done >= seg.SegmentTotal() {
+			continue
+		}
+		seg.worker = id
+		seg.startedAt = time.Now()
+		seg.startDone = seg.Done
+		return i, true
+	}
+	return -1, false
+}
+
+// stealSegment 工作窃取：从「预计还要下载 > 3s」的最慢连接手里抢走一半剩余量。
+func (e *Engine) stealSegment(ts *taskState, helper int) (int, bool) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	now := time.Now()
+	best := -1
+	var bestRemain int64
+	for i := range ts.task.Segments {
+		seg := &ts.task.Segments[i]
+		if seg.Complete || seg.worker < 0 {
+			continue
+		}
+		remain := seg.Remain()
+		if remain < stealMinChunk {
+			continue
+		}
+		elapsed := now.Sub(seg.startedAt)
+		if elapsed < stealMinElapsed || seg.startedAt.IsZero() {
+			continue
+		}
+		got := float64(seg.Done - seg.startDone)
+		rate := got / elapsed.Seconds()
+		est := math.Inf(1)
+		if rate > 0 {
+			est = float64(remain) / rate
+		}
+		if est > stealThresholdSeconds && remain > bestRemain {
+			best = i
+			bestRemain = remain
+		}
+	}
+	if best < 0 {
+		return -1, false
+	}
+	seg := &ts.task.Segments[best]
+	oldEnd := seg.End
+	steal := bestRemain / 2
+	split := oldEnd - steal + 1
+	seg.End = split - 1
+	ts.task.Segments = append(ts.task.Segments, Segment{
+		Begin: split, End: oldEnd, worker: helper, startedAt: now, startDone: 0,
+	})
+	return len(ts.task.Segments) - 1, true
 }
 
 func (e *Engine) downloadSegment(ctx context.Context, ts *taskState, index int, url string, total int64, fh *os.File, opts Options) error {
@@ -487,17 +660,26 @@ func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawU
 		ts.mu.Unlock()
 		return nil
 	}
+	ts.mu.Lock()
+	opts := ts.task.Options
+	client := ts.client
+	if client == nil {
+		client = httpClient
+	}
+	ts.mu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, seg.End))
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", userAgent)
+	applyHeaders(req, opts)
 	if seg.Done > 0 && etag != "" {
 		req.Header.Set("If-Range", etag)
 	}
-	resp, err := httpClient.Do(req)
+	release := e.acquireHostSlot(req.URL.Host)
+	defer release()
+	resp, err := client.Do(req)
 	if err != nil {
 		return retryable("%v", err)
 	}
@@ -535,6 +717,11 @@ func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawU
 		return retryable("server ignored Range")
 	case http.StatusRequestedRangeNotSatisfiable:
 		return retryable("range not satisfiable")
+	case http.StatusTooManyRequests:
+		ts.mu.Lock()
+		ts.expandUntil = time.Now().Add(10 * time.Second)
+		ts.mu.Unlock()
+		return &httpStatusError{status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	default:
 		return &httpStatusError{status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
 	}
@@ -542,9 +729,30 @@ func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawU
 
 func (e *Engine) readSegment(ctx context.Context, ts *taskState, index int, body io.Reader, pos, end int64, fh *os.File) error {
 	buf := make([]byte, 64*1024)
+	notified := false
 	for {
+		ts.mu.Lock()
+		curEnd := ts.task.Segments[index].End
+		ts.mu.Unlock()
+		if pos-1 >= curEnd {
+			ts.mu.Lock()
+			ts.task.Segments[index].Complete = true
+			ts.mu.Unlock()
+			return nil
+		}
 		n, rerr := body.Read(buf)
 		if n > 0 {
+			// 可能已被窃取：只写到当前 End 为止
+			limit := curEnd - pos + 1
+			if limit <= 0 {
+				ts.mu.Lock()
+				ts.task.Segments[index].Complete = true
+				ts.mu.Unlock()
+				return nil
+			}
+			if int64(n) > limit {
+				n = int(limit)
+			}
 			if err := e.throttle(ctx, ts, int64(n)); err != nil {
 				return err
 			}
@@ -555,17 +763,33 @@ func (e *Engine) readSegment(ctx context.Context, ts *taskState, index int, body
 			ts.mu.Lock()
 			ts.task.Segments[index].Done += int64(n)
 			ts.done += int64(n)
+			if !notified && ts.expand != nil {
+				notified = true
+				select {
+				case ts.expand <- struct{}{}:
+				default:
+				}
+			}
 			ts.mu.Unlock()
+			if pos-1 >= curEnd {
+				ts.mu.Lock()
+				ts.task.Segments[index].Complete = true
+				ts.mu.Unlock()
+				return nil
+			}
 		}
 		if rerr != nil {
 			if rerr == io.EOF {
-				if pos-1 == end {
+				ts.mu.Lock()
+				ce := ts.task.Segments[index].End
+				ts.mu.Unlock()
+				if pos-1 == ce {
 					ts.mu.Lock()
 					ts.task.Segments[index].Complete = true
 					ts.mu.Unlock()
 					return nil
 				}
-				return retryable("short read: got up to %d, want %d", pos-1, end)
+				return retryable("short read: got up to %d, want %d", pos-1, ce)
 			}
 			return retryable("%v", rerr)
 		}
@@ -590,13 +814,20 @@ func (e *Engine) downloadSingle(ctx context.Context, ts *taskState, fh *os.File)
 	ts.mu.Lock()
 	rawURL := ts.task.URL
 	ts.mu.Unlock()
+	ts.mu.Lock()
+	opts := ts.task.Options
+	client := ts.client
+	if client == nil {
+		client = httpClient
+	}
+	ts.mu.Unlock()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Accept-Encoding", "identity")
-	req.Header.Set("User-Agent", userAgent)
-	resp, err := httpClient.Do(req)
+	applyHeaders(req, opts)
+	resp, err := client.Do(req)
 	if err != nil {
 		return retryable("%v", err)
 	}

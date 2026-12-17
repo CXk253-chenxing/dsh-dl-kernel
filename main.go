@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"flag"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,6 +20,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `dsh-dl —— DSH 下载内核（M0）
 用法：
   dsh-dl fetch <url> [选项]     下载一个直链
+  dsh-dl serve [选项]            NDJSON 服务模式（stdin 命令 / stdout 事件）
   dsh-dl version
 
 选项：
@@ -29,7 +32,15 @@ func usage() {
   --sha256 <hex>       完成后校验
   --retries <n>        每分片重试次数（默认 3）
   --state <目录>       状态目录（默认 ~/.dsh/dsh-dl）
-  --json               事件以 NDJSON 输出到 stdout`)
+  --json               事件以 NDJSON 输出到 stdout
+  --proxy <url>        代理（http:// 或 https://）
+  --header <k: v>      自定义请求头（可重复）
+  --user-agent <ua>    User-Agent
+  --priority <n>       队列优先级（数字大优先）
+  --max-concurrent <n> 同时下载任务数（默认 0 不限）
+  --global-rate <n>    全局限速（字节/秒，默认 0）
+  --host-limit <n>     每主机连接上限（默认 16）
+  --resume             启动时自动恢复暂停的任务（serve）`)
 }
 
 func main() {
@@ -42,6 +53,8 @@ func main() {
 		fmt.Println("dsh-dl 0.1.0")
 	case "fetch":
 		os.Exit(cmdFetch(os.Args[2:]))
+	case "serve":
+		os.Exit(cmdServe(os.Args[2:]))
 	default:
 		usage()
 		os.Exit(2)
@@ -59,6 +72,14 @@ func cmdFetch(args []string) int {
 	retries := fs.Int("retries", 3, "retries per segment")
 	stateDir := fs.String("state", defaultStateDir(), "state dir")
 	asJSON := fs.Bool("json", false, "NDJSON events")
+	proxy := fs.String("proxy", "", "proxy url")
+	headers := headerFlag{}
+	fs.Var(&headers, "header", "custom header k:v (repeatable)")
+	ua := fs.String("user-agent", "", "user agent")
+	priority := fs.Int("priority", 0, "queue priority")
+	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent tasks")
+	globalRate := fs.Int64("global-rate", 0, "global rate limit")
+	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
 	// 允许 URL 写在选项前（Go flag 遇到首个非选项就停止解析，这里把首个位置参数挪到末尾）
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
@@ -86,13 +107,16 @@ func cmdFetch(args []string) int {
 			fmt.Fprintf(os.Stderr, "\n状态: %s\n", ev.Status)
 		}
 	}
-	eng := engine.New(*stateDir, emit)
+	eng := engine.NewWithConfig(*stateDir, engine.Config{
+		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
+	}, emit)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	t, err := eng.Add(url, engine.Options{
 		Connections: *conns, MinSegmentSize: *minSeg, SpeedLimit: *rate,
 		SHA256: *sha, Retries: *retries, Dir: *dir, Name: *name,
+		Proxy: *proxy, Headers: headers.Map(), UserAgent: *ua, Priority: *priority,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
@@ -134,3 +158,123 @@ func humanBytes(n int64) string {
 }
 
 var _ = time.Second
+
+// headerFlag 支持重复的 --header "Key: Value"。
+type headerFlag []string
+
+func (h *headerFlag) String() string { return strings.Join(*h, ",") }
+
+func (h *headerFlag) Set(v string) error {
+	*h = append(*h, v)
+	return nil
+}
+
+func (h headerFlag) Map() map[string]string {
+	if len(h) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	for _, item := range h {
+		if i := strings.Index(item, ":"); i > 0 {
+			out[strings.TrimSpace(item[:i])] = strings.TrimSpace(item[i+1:])
+		}
+	}
+	return out
+}
+
+// ---- serve：NDJSON 服务模式 ----
+
+type rpcRequest struct {
+	Op      string          `json:"op"`
+	ID      string          `json:"id,omitempty"`
+	URL     string          `json:"url,omitempty"`
+	Rate    int64           `json:"rate,omitempty"`
+	Options *engine.Options `json:"options,omitempty"`
+}
+
+func cmdServe(args []string) int {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	stateDir := fs.String("state", defaultStateDir(), "state dir")
+	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent tasks")
+	globalRate := fs.Int64("global-rate", 0, "global rate limit")
+	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
+	resume := fs.Bool("resume", false, "resume paused tasks on start")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+
+	var outMu sync.Mutex
+	write := func(v any) {
+		outMu.Lock()
+		defer outMu.Unlock()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return
+		}
+		fmt.Println(string(raw))
+	}
+
+	eng := engine.NewWithConfig(*stateDir, engine.Config{
+		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
+	}, func(ev engine.Event) { write(ev) })
+
+	if *resume {
+		eng.ResumeAll()
+	}
+
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var req rpcRequest
+		if err := json.Unmarshal([]byte(line), &req); err != nil {
+			write(map[string]any{"ev": "error", "message": "invalid json: " + err.Error()})
+			continue
+		}
+		switch req.Op {
+		case "add":
+			opts := engine.Options{}
+			if req.Options != nil {
+				opts = *req.Options
+			}
+			t, err := eng.Add(req.URL, opts)
+			if err != nil {
+				write(map[string]any{"ev": "error", "message": err.Error()})
+			} else {
+				write(map[string]any{"ev": "added", "id": t.ID})
+			}
+		case "pause":
+			if err := eng.Pause(req.ID); err != nil {
+				write(map[string]any{"ev": "error", "message": err.Error()})
+			} else {
+				write(map[string]any{"ev": "ok", "op": "pause", "id": req.ID})
+			}
+		case "resume":
+			if err := eng.Resume(req.ID); err != nil {
+				write(map[string]any{"ev": "error", "message": err.Error()})
+			} else {
+				write(map[string]any{"ev": "ok", "op": "resume", "id": req.ID})
+			}
+		case "cancel":
+			if err := eng.Cancel(req.ID); err != nil {
+				write(map[string]any{"ev": "error", "message": err.Error()})
+			} else {
+				write(map[string]any{"ev": "ok", "op": "cancel", "id": req.ID})
+			}
+		case "list":
+			write(map[string]any{"ev": "list", "tasks": eng.List()})
+		case "limit":
+			eng.GlobalLimiter().SetRate(req.Rate)
+			write(map[string]any{"ev": "ok", "op": "limit", "rate": req.Rate})
+		case "shutdown":
+			write(map[string]any{"ev": "ok", "op": "shutdown"})
+			return 0
+		default:
+			write(map[string]any{"ev": "error", "message": "unknown op: " + req.Op})
+		}
+	}
+	return 0
+}

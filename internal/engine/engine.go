@@ -6,43 +6,77 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 )
 
+// Config 是引擎级配置（M1）。
+type Config struct {
+	MaxConcurrent int   // 同时下载的任务数；<=0 表示不限制
+	GlobalRate    int64 // 全局限速（字节/秒），0 不限
+	HostLimit     int   // 每个 host 的最大连接数，<=0 用默认 16
+}
+
 // Engine 是内核的入口：管理任务、事件与状态目录。
 type Engine struct {
-	mu        sync.Mutex
-	tasks     map[string]*taskState
-	stateDir  string
-	emit      func(Event)
-	globalLim *Limiter
+	mu            sync.Mutex
+	tasks         map[string]*taskState
+	stateDir      string
+	emit          func(Event)
+	globalLim     *Limiter
+	maxConcurrent int
+	hostLimit     int
+
+	hostSemMu sync.Mutex
+	hostSems  map[string]chan struct{}
 }
 
 type taskState struct {
-	mu       sync.Mutex
-	task     Task
-	cancel   context.CancelFunc
-	doneCh   chan struct{}
-	limiter  *Limiter
-	done     int64 // 访问需持有 mu
-	paused   bool
-	canceled bool
+	mu          sync.Mutex
+	task        Task
+	cancel      context.CancelFunc
+	doneCh      chan struct{}
+	limiter     *Limiter
+	done        int64 // 访问需持有 mu
+	paused      bool
+	canceled    bool
+	started     bool          // 是否已启动 goroutine（队列调度用）
+	expandUntil time.Time     // 429 后暂停慢启动扩张的时间
+	expand      chan struct{} // 慢启动：收到首批数据即触发扩张
+	client      *http.Client
 }
 
-// New 创建引擎并加载历史任务（未完成的任务恢复为 paused，等待 Resume）。
+// New 创建引擎（无队列/限速配置），并加载历史任务。
 func New(stateDir string, emit func(Event)) *Engine {
+	return NewWithConfig(stateDir, Config{}, emit)
+}
+
+// NewWithConfig 创建带配置的引擎并加载历史任务（未完成任务恢复为 paused）。
+func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 	if emit == nil {
 		emit = func(Event) {}
 	}
-	e := &Engine{tasks: map[string]*taskState{}, stateDir: stateDir, emit: emit}
-	e.globalLim = NewLimiter(0)
+	e := &Engine{tasks: map[string]*taskState{}, stateDir: stateDir, emit: emit,
+		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit}
+	if e.hostLimit <= 0 {
+		e.hostLimit = 16
+	}
+	e.hostSems = map[string]chan struct{}{}
+	e.globalLim = NewLimiter(cfg.GlobalRate)
 	_ = os.MkdirAll(e.stateDir, 0o755)
 	e.loadStates()
 	return e
 }
+
+// HostLimit 返回每主机连接上限。
+func (e *Engine) HostLimit() int { return e.hostLimit }
+
+// GlobalLimiter 返回全局限速器。
+func (e *Engine) GlobalLimiter() *Limiter { return e.globalLim }
 
 func (e *Engine) taskFile(id string) string {
 	return filepath.Join(e.stateDir, id+".json")
@@ -141,14 +175,67 @@ func (e *Engine) Add(url string, opts Options) (*Task, error) {
 	e.mu.Lock()
 	e.tasks[ts.task.ID] = ts
 	e.mu.Unlock()
-	e.startTask(ts)
+	if e.maxConcurrent > 0 {
+		e.schedule()
+	} else {
+		e.startTask(ts)
+	}
 	t := ts.task
 	return &t, nil
+}
+
+// schedule 按优先级从 queued 任务中启动，直到 MaxConcurrent。
+func (e *Engine) schedule() {
+	e.mu.Lock()
+	if e.maxConcurrent <= 0 {
+		e.mu.Unlock()
+		return
+	}
+	running := 0
+	var waiting []*taskState
+	for _, ts := range e.tasks {
+		ts.mu.Lock()
+		if ts.started {
+			running++
+		} else if ts.task.Status == StatusQueued {
+			waiting = append(waiting, ts)
+		}
+		ts.mu.Unlock()
+	}
+	for _, ts := range waiting {
+		_ = ts
+	}
+	if len(waiting) > 0 {
+		sortTasks(waiting)
+	}
+	for _, ts := range waiting {
+		if running >= e.maxConcurrent {
+			break
+		}
+		ts.mu.Lock()
+		ts.started = true
+		ts.mu.Unlock()
+		running++
+		e.startTask(ts)
+	}
+	e.mu.Unlock()
+}
+
+func sortTasks(list []*taskState) {
+	sort.Slice(list, func(i, j int) bool {
+		pi := list[i].task.Options.Priority
+		pj := list[j].task.Options.Priority
+		if pi != pj {
+			return pi > pj
+		}
+		return list[i].task.CreatedAt.Before(list[j].task.CreatedAt)
+	})
 }
 
 // startTask 启动一次运行；每次运行有独立的 doneCh。
 func (e *Engine) startTask(ts *taskState) {
 	ts.mu.Lock()
+	ts.started = true
 	doneCh := make(chan struct{})
 	ts.doneCh = doneCh
 	ctx, cancel := context.WithCancel(context.Background())
@@ -202,10 +289,12 @@ func (e *Engine) run(ts *taskState, ctx context.Context, cancel context.CancelFu
 		ts.task.CompletedAt = &finished
 	}
 	id, status, errText := ts.task.ID, ts.task.Status, ts.task.Error
+	ts.started = false
 	close(doneCh)
 	ts.mu.Unlock()
 	e.saveState(ts)
 	e.emitEvent(Event{Type: "state", ID: id, Status: status, Error: errText})
+	go e.schedule()
 }
 
 // Pause 暂停任务（保留已下载数据）。
@@ -247,27 +336,68 @@ func (e *Engine) Resume(id string) error {
 	}
 	ts.paused = false
 	ts.canceled = false
+	ts.task.Status = StatusQueued
 	ts.mu.Unlock()
-	e.startTask(ts)
+	if e.maxConcurrent > 0 {
+		e.schedule()
+	} else {
+		e.startTask(ts)
+	}
 	return nil
 }
 
-// Wait 阻塞直到任务进入终态。
+// Wait 阻塞直到任务进入终态（或暂停）。队列里的任务会等待其开始；
+// 因为每次运行都会换一个 doneCh，这里循环读取并轮询兜底。
 func (e *Engine) Wait(ctx context.Context, id string) (*Task, error) {
 	ts := e.get(id)
 	if ts == nil {
 		return nil, fmt.Errorf("task %s not found", id)
 	}
-	ts.mu.Lock()
-	doneCh := ts.doneCh
-	ts.mu.Unlock()
-	select {
-	case <-doneCh:
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	for {
+		ts.mu.Lock()
+		st := ts.task.Status
+		doneCh := ts.doneCh
+		t := ts.task
+		ts.mu.Unlock()
+		switch st {
+		case StatusCompleted, StatusFailed, StatusCanceled, StatusPaused:
+			return &t, nil
+		}
+		select {
+		case <-doneCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(150 * time.Millisecond):
+		}
 	}
-	ts.mu.Lock()
-	defer ts.mu.Unlock()
-	t := ts.task
-	return &t, nil
+}
+
+// ResumeAll 恢复所有暂停的任务（serve --resume 用）。
+func (e *Engine) ResumeAll() {
+	e.mu.Lock()
+	ids := make([]string, 0)
+	for id, ts := range e.tasks {
+		ts.mu.Lock()
+		if ts.task.Status == StatusPaused || ts.task.Status == StatusQueued {
+			ids = append(ids, id)
+		}
+		ts.mu.Unlock()
+	}
+	e.mu.Unlock()
+	for _, id := range ids {
+		_ = e.Resume(id)
+	}
+}
+
+// acquireHostSlot 取得某个 host 的连接槽位（每主机连接上限）；返回的 release 必须在请求结束时调用。
+func (e *Engine) acquireHostSlot(host string) func() {
+	e.hostSemMu.Lock()
+	ch, ok := e.hostSems[host]
+	if !ok {
+		ch = make(chan struct{}, e.hostLimit)
+		e.hostSems[host] = ch
+	}
+	e.hostSemMu.Unlock()
+	ch <- struct{}{}
+	return func() { <-ch }
 }
