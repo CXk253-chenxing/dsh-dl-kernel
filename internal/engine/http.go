@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -39,7 +40,35 @@ const (
 	stealMinElapsed       = 2 * time.Second
 )
 
+// DefaultOverseasHosts 是 AutoProxy 模式下默认走代理的境外常见域名后缀。
+var DefaultOverseasHosts = []string{
+	"github.com", "githubusercontent.com", "githubassets.com", "ghproxy.com",
+	"google.com", "googleapis.com", "gstatic.com", "googlevideo.com", "youtube.com",
+	"npmjs.org", "npmjs.com", "yarnpkg.com", "pypi.org", "pythonhosted.org",
+	"crates.io", "rustup.rs", "docker.io", "docker.com",
+	"golang.org", "proxy.golang.org", "sum.golang.org", "goproxy.io",
+	"cloudflare.com", "cdnjs.cloudflare.com", "jsdelivr.net", "unpkg.com",
+	"huggingface.co", "cdn-lfs.huggingface.co", "openai.com", "anthropic.com",
+	"sourceforge.net", "gitlab.com", "bitbucket.org", "stackoverflow.com",
+	"wikipedia.org", "telegram.org", "discord.com", "mega.nz",
+}
+
+func hostMatchesAny(host string, suffixes []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, s := range suffixes {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			continue
+		}
+		if h == s || strings.HasSuffix(h, "."+s) {
+			return true
+		}
+	}
+	return false
+}
+
 // clientFor 为任务构造 HTTP 客户端（支持代理）；无代理时复用全局客户端。
+// AutoProxy=true 时：境外域名走代理、境内/其它直连（按 Config.OverseasHosts，未配置用默认列表）。
 func (e *Engine) clientFor(opts Options) *http.Client {
 	if opts.Proxy == "" {
 		return httpClient
@@ -48,12 +77,35 @@ func (e *Engine) clientFor(opts Options) *http.Client {
 	if err != nil {
 		return httpClient
 	}
-	if tr, ok := httpClient.Transport.(*http.Transport); ok {
-		clone := tr.Clone()
-		clone.Proxy = http.ProxyURL(u)
-		return &http.Client{Transport: clone}
+	tr, ok := httpClient.Transport.(*http.Transport)
+	if !ok {
+		return httpClient
 	}
-	return httpClient
+	clone := tr.Clone()
+	if opts.AutoProxy {
+		hosts := e.overseasHosts
+		if len(hosts) == 0 {
+			hosts = DefaultOverseasHosts
+		}
+		// 代理本身所在 host 永远直连，避免代理环回
+		proxyHost := strings.ToLower(u.Hostname())
+		clone.Proxy = func(req *http.Request) (*url.URL, error) {
+			if req == nil || req.URL == nil {
+				return nil, nil
+			}
+			host := strings.ToLower(req.URL.Hostname())
+			if host == proxyHost || hostMatchesAny(host, []string{"localhost", "127.0.0.1"}) {
+				return nil, nil
+			}
+			if hostMatchesAny(host, hosts) {
+				return u, nil
+			}
+			return nil, nil
+		}
+	} else {
+		clone.Proxy = http.ProxyURL(u)
+	}
+	return &http.Client{Transport: clone}
 }
 
 // applyHeaders 把任务级请求头/UA 应用到请求上；Range / If-Range / Accept-Encoding 由内核控制。
@@ -275,6 +327,8 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		return e.downloadDASH(ctx, ts, opts)
 	case ProtocolTorrent, ProtocolMagnet:
 		return e.downloadTorrent(ctx, ts, opts)
+	case ProtocolED2K:
+		return e.downloadED2K(ctx, ts, opts)
 	}
 
 	client := e.clientFor(opts)
@@ -307,13 +361,19 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 			candidates = append(candidates, strings.TrimRight(prefix, "/")+"/"+primaryURL)
 		}
 	}
-	mirrors := make([]string, 0, len(candidates))
+	type mirrorProbe struct {
+		url string
+		lat time.Duration
+	}
+	var validMirrors []mirrorProbe
 	for _, m := range candidates {
 		m = strings.TrimSpace(m)
 		if m == "" || m == primaryURL {
 			continue
 		}
+		start := time.Now()
 		mi, merr := e.probe(ctx, m, opts, client)
+		lat := time.Since(start)
 		if merr != nil {
 			continue
 		}
@@ -323,7 +383,13 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 		if info.Total > 0 && mi.Total > 0 && mi.Total != info.Total {
 			continue
 		}
-		mirrors = append(mirrors, m)
+		validMirrors = append(validMirrors, mirrorProbe{url: m, lat: lat})
+	}
+	// 实测延迟排序，快的镜像优先
+	sort.SliceStable(validMirrors, func(i, j int) bool { return validMirrors[i].lat < validMirrors[j].lat })
+	mirrors := make([]string, 0, len(validMirrors))
+	for _, v := range validMirrors {
+		mirrors = append(mirrors, v.url)
 	}
 
 	ts.mu.Lock()

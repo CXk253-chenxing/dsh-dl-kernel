@@ -352,7 +352,7 @@ func TestDetectProtocol(t *testing.T) {
 
 func TestUnsupportedProtocolFailsCleanly(t *testing.T) {
 	eng := New(t.TempDir(), nil)
-	task, err := eng.Add("ed2k://|file|a|1|abcdef|/", Options{Dir: t.TempDir()})
+	task, err := eng.Add("file:///tmp/nope.bin", Options{Dir: t.TempDir()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -368,7 +368,7 @@ func TestUnsupportedProtocolFailsCleanly(t *testing.T) {
 	if !strings.Contains(done.Error, "not implemented") {
 		t.Fatalf("error=%q", done.Error)
 	}
-	if done.Protocol != "ed2k" {
+	if done.Protocol != "file" {
 		t.Fatalf("protocol=%q", done.Protocol)
 	}
 }

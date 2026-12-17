@@ -2,6 +2,22 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M6：补全项
+
+- **ED2K**（`goed2k`，MIT；`Options.ED2KServers` / 默认服务器；KAD 走 `EnableDHT`）：`ed2k://|file|…|/` 下载；
+  进度来自库的 `TransferStatus.TotalDone`；**限速/断点续传由库管理**（我们的 `SpeedLimit` 对 ED2K 不生效）
+- **HLS 直播**：没有 `EXT-X-ENDLIST` 时轮询 playlist，按 media sequence 增量下载并顺序写入；
+  出现 ENDLIST 正常收尾；60s 无新分片报错
+- **DASH `$Time$`**：支持 `<SegmentTimeline><S t d r/></SegmentTimeline>`（`$Time$`、`$Time%0Nd$`），`r=-1` 用
+  `mediaPresentationDuration` 推算；`$Number$`/`$RepresentationID$`/`$Bandwidth$` 同前
+- **DASH 音视频双轨**：video 与 audio 两条 AdaptationSet 都下（并发）；有 ffmpeg 就 `-c copy -movflags +faststart` 合成；
+  没有/失败则保留 `<base>.video.mp4` + `<base>.audio.m4a`（`Task.Files` 记录）
+- **BT**：`Options.BTFiles` 选择性下载（只下指定文件下标）；`BTSeed/BTSeedTimeMs/BTSeedRatio` 下载后做种；
+  限速优先任务级，否则引擎级共享 `btGlobal`（`--global-rate` / serve `limit` 同步更新）
+- **镜像按实测延迟排序**：镜像探测时的耗时决定顺序
+- **境内外代理自动分流**：`Options.AutoProxy` + `Options.Proxy`；`Config.OverseasHosts`（默认内置 github/google/npm/pypi 等常见境外域名），
+  境外走代理、境内直连；`--auto-proxy` / `--overseas-host`
+
 ## M5.1 集成校验与修复（把各协议真正接进同一套机制）
 
 - **限速贯通**：HLS/DASH 分片下载接入 `throttle`（全局+任务）；BT 接入 anacrolix `DownloadRateLimiter`（按 `Options.SpeedLimit`）

@@ -267,9 +267,6 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(text, "#EXT-X-ENDLIST") {
-		return fmt.Errorf("HLS live streams are not supported yet (no EXT-X-ENDLIST)")
-	}
 	if name == "" {
 		base := path.Base(finalURL)
 		base = strings.TrimSuffix(base, path.Ext(base))
@@ -277,6 +274,10 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 			base = "video"
 		}
 		name = base + ".ts"
+	}
+	if !strings.Contains(text, "#EXT-X-ENDLIST") {
+		// 直播：没有 ENDLIST → 轮询 playlist 增量下载
+		return e.downloadHLSLive(ctx, ts, opts, client, text, finalURL, pl, dir, name)
 	}
 	finalPath := filepath.Join(dir, name)
 	partPath := finalPath + ".part"
@@ -286,108 +287,7 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 	ts.done = 0
 	ts.mu.Unlock()
 
-	// 取 key（每个 key URI 一次）
 	keyCache := map[string][]byte{}
-	fetchKey := func(k *hlsKey) ([]byte, error) {
-		if k == nil || k.method == "" || k.method == "NONE" {
-			return nil, nil
-		}
-		if k.method != "AES-128" {
-			return nil, fmt.Errorf("unsupported HLS key method %q", k.method)
-		}
-		if k.uri == "" {
-			return nil, fmt.Errorf("HLS AES-128 key missing URI")
-		}
-		if b, ok := keyCache[k.uri]; ok {
-			return b, nil
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.uri, nil)
-		if err != nil {
-			return nil, err
-		}
-		applyHeaders(req, opts)
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, err
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("fetch HLS key: HTTP %d", resp.StatusCode)
-		}
-		b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		if err != nil {
-			return nil, err
-		}
-		if len(b) != 16 {
-			return nil, fmt.Errorf("HLS key length %d (want 16)", len(b))
-		}
-		keyCache[k.uri] = b
-		return b, nil
-	}
-
-	// 下载单个分片（含重试/AES 解密）
-	fetchSeg := func(uri string, key *hlsKey, seq int64, byteRange string) ([]byte, error) {
-		var lastErr error
-		for attempt := 0; attempt <= opts.Retries; attempt++ {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
-			if rerr != nil {
-				return nil, rerr
-			}
-			applyHeaders(req, opts)
-			if byteRange != "" {
-				parts := strings.SplitN(byteRange, "@", 2)
-				ln, lerr := strconv.ParseInt(parts[0], 10, 64)
-				if lerr == nil {
-					start := int64(0)
-					if len(parts) == 2 {
-						if v, perr := strconv.ParseInt(parts[1], 10, 64); perr == nil {
-							start = v
-						}
-					}
-					req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+ln-1))
-				}
-			}
-			resp, derr := client.Do(req)
-			if derr != nil {
-				lastErr = retryable("%v", derr)
-			} else {
-				body, berr := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
-				_ = resp.Body.Close()
-				if berr != nil {
-					lastErr = retryable("%v", berr)
-				} else if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
-					lastErr = &httpStatusError{status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
-				} else {
-					if key != nil && key.method == "AES-128" {
-						kb, kerr := fetchKey(key)
-						if kerr != nil {
-							return nil, kerr
-						}
-						plain, aerr := aesDecryptCBC(body, kb, ivForSegment(key, seq))
-						if aerr != nil {
-							lastErr = retryable("%v", aerr)
-						} else {
-							return plain, nil
-						}
-					} else {
-						return body, nil
-					}
-				}
-			}
-			if !isRetryable(lastErr) {
-				return nil, lastErr
-			}
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(backoff(attempt)):
-			}
-		}
-		return nil, lastErr
-	}
 
 	// 并发下载到临时分片文件，再顺序拼接
 	workDir, err := os.MkdirTemp(dir, ".hls-*")
@@ -441,7 +341,7 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 					return
 				}
 				ent := entries[i]
-				data, derr := fetchSeg(ent.uri, ent.keyRef, ent.seq, ent.rangeStr)
+				data, derr := e.hlsSegmentBytes(ctx, opts, client, keyCache, ent.uri, ent.keyRef, ent.seq, ent.rangeStr)
 				if derr != nil {
 					mu.Lock()
 					if firstErr == nil {
@@ -504,4 +404,187 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 	ts.done = total
 	ts.mu.Unlock()
 	return e.finalizeFile(ts, out, opts, partPath, finalPath)
+}
+
+// hlsKeyBytes 取 AES-128 key（缓存）。
+func (e *Engine) hlsKeyBytes(ctx context.Context, opts Options, client *http.Client, cache map[string][]byte, k *hlsKey) ([]byte, error) {
+	if k == nil || k.method == "" || k.method == "NONE" {
+		return nil, nil
+	}
+	if k.method != "AES-128" {
+		return nil, fmt.Errorf("unsupported HLS key method %q", k.method)
+	}
+	if k.uri == "" {
+		return nil, fmt.Errorf("HLS AES-128 key missing URI")
+	}
+	if b, ok := cache[k.uri]; ok {
+		return b, nil
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, k.uri, nil)
+	if err != nil {
+		return nil, err
+	}
+	applyHeaders(req, opts)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("fetch HLS key: HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) != 16 {
+		return nil, fmt.Errorf("HLS key length %d (want 16)", len(b))
+	}
+	cache[k.uri] = b
+	return b, nil
+}
+
+// hlsSegmentBytes 下载并（如需要）解密一个 HLS 分片，带重试。
+func (e *Engine) hlsSegmentBytes(ctx context.Context, opts Options, client *http.Client, keyCache map[string][]byte, uri string, key *hlsKey, seq int64, byteRange string) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt <= opts.Retries; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, uri, nil)
+		if rerr != nil {
+			return nil, rerr
+		}
+		applyHeaders(req, opts)
+		if byteRange != "" {
+			parts := strings.SplitN(byteRange, "@", 2)
+			ln, lerr := strconv.ParseInt(parts[0], 10, 64)
+			if lerr == nil {
+				start := int64(0)
+				if len(parts) == 2 {
+					if v, perr := strconv.ParseInt(parts[1], 10, 64); perr == nil {
+						start = v
+					}
+				}
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, start+ln-1))
+			}
+		}
+		resp, derr := client.Do(req)
+		if derr != nil {
+			lastErr = retryable("%v", derr)
+		} else {
+			body, berr := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+			_ = resp.Body.Close()
+			if berr != nil {
+				lastErr = retryable("%v", berr)
+			} else if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+				lastErr = &httpStatusError{status: resp.StatusCode, retryAfter: parseRetryAfter(resp.Header.Get("Retry-After"))}
+			} else {
+				if key != nil && key.method == "AES-128" {
+					kb, kerr := e.hlsKeyBytes(ctx, opts, client, keyCache, key)
+					if kerr != nil {
+						return nil, kerr
+					}
+					plain, aerr := aesDecryptCBC(body, kb, ivForSegment(key, seq))
+					if aerr != nil {
+						lastErr = retryable("%v", aerr)
+					} else {
+						return plain, nil
+					}
+				} else {
+					return body, nil
+				}
+			}
+		}
+		if !isRetryable(lastErr) {
+			return nil, lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(backoff(attempt)):
+		}
+	}
+	return nil, lastErr
+}
+
+// downloadHLSLive 处理没有 #EXT-X-ENDLIST 的直播流：轮询 playlist 增量下载（顺序写）。
+func (e *Engine) downloadHLSLive(ctx context.Context, ts *taskState, opts Options, client *http.Client, text, playlistURL string, pl *hlsPlaylist, dir, name string) error {
+	finalPath := filepath.Join(dir, name)
+	partPath := finalPath + ".part"
+	ts.mu.Lock()
+	ts.task.Name = name
+	ts.task.Protocol = string(ProtocolHLS)
+	ts.done = 0
+	ts.mu.Unlock()
+
+	fh, err := os.OpenFile(partPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer fh.Close()
+
+	stop := e.startProgressTicker(ts)
+	defer stop()
+
+	keyCache := map[string][]byte{}
+	nextSeq := int64(0)
+	if len(pl.segments) > 0 {
+		nextSeq = pl.segments[0].seq
+	}
+	pos := int64(0)
+	lastNew := time.Now()
+
+	for {
+		for _, seg := range pl.segments {
+			if seg.seq < nextSeq {
+				continue
+			}
+			data, derr := e.hlsSegmentBytes(ctx, opts, client, keyCache, seg.uri, seg.key, seg.seq, seg.byteRange)
+			if derr != nil {
+				return derr
+			}
+			if _, werr := fh.WriteAt(data, pos); werr != nil {
+				return werr
+			}
+			pos += int64(len(data))
+			ts.mu.Lock()
+			ts.done = pos
+			ts.mu.Unlock()
+			nextSeq = seg.seq + 1
+			lastNew = time.Now()
+		}
+		if strings.Contains(text, "#EXT-X-ENDLIST") {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(1500 * time.Millisecond):
+		}
+		nextText, nextURL, ferr := e.fetchText(ctx, playlistURL, opts, client)
+		if ferr != nil {
+			if time.Since(lastNew) > 60*time.Second {
+				return ferr
+			}
+			continue
+		}
+		text = nextText
+		newPl, perr := parseHLS(text, nextURL, 0)
+		if perr != nil {
+			if time.Since(lastNew) > 60*time.Second {
+				return perr
+			}
+			continue
+		}
+		pl = newPl
+		if time.Since(lastNew) > 120*time.Second {
+			return fmt.Errorf("HLS live: no new segments for 120s")
+		}
+	}
+	ts.mu.Lock()
+	ts.task.Total = pos
+	ts.done = pos
+	ts.mu.Unlock()
+	return e.finalizeFile(ts, fh, opts, partPath, finalPath)
 }

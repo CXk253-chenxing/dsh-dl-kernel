@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -48,7 +49,10 @@ func usage() {
   --timeout <毫秒>     单任务超时
   --cleanup-on-failure 失败时删除 .part
   --mirror-auto        按 --mirror-prefix 生成镜像候选
-  --mirror-prefix <前缀> 自动镜像前缀（可重复）`)
+  --mirror-prefix <前缀> 自动镜像前缀（可重复）
+  --auto-proxy         境外走代理、境内直连（配合 --proxy/--overseas-host）
+  --bt-files <csv>     BT 只下这些文件下标
+  --seed               下完做种；--seed-ratio / --seed-time 控制`)
 }
 
 func main() {
@@ -100,9 +104,16 @@ func cmdFetch(args []string) int {
 	checksum := fs.String("checksum", "", "checksum: bare hex / algo:hex / SRI (md5,sha1,sha256,sha512)")
 	timeoutMs := fs.Int64("timeout", 0, "per-task timeout in ms")
 	cleanup := fs.Bool("cleanup-on-failure", false, "delete .part on failure")
+	btFilesFlag := fs.String("bt-files", "", "comma-separated file indexes to download for torrents")
+	btSeed := fs.Bool("seed", false, "seed after torrent completes")
+	btSeedRatio := fs.Float64("seed-ratio", 0, "stop seeding at this ratio (default 1.0)")
+	btSeedTime := fs.Int64("seed-time", 0, "max seeding time in ms (0 = no time limit)")
 	autoMirror := fs.Bool("mirror-auto", false, "auto-generate mirror candidates from --mirror-prefix")
 	prefixFlag := mirrorFlag{}
 	fs.Var(&prefixFlag, "mirror-prefix", "mirror prefix for --mirror-auto (repeatable)")
+	autoProxy := fs.Bool("auto-proxy", false, "overseas hosts via proxy, others direct (needs --proxy)")
+	overseasFlag := mirrorFlag{}
+	fs.Var(&overseasFlag, "overseas-host", "host suffix routed via proxy when --auto-proxy (repeatable)")
 	// 允许 URL 写在选项前（Go flag 遇到首个非选项就停止解析，这里把首个位置参数挪到末尾）
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		args = append(append([]string{}, args[1:]...), args[0])
@@ -133,7 +144,7 @@ func cmdFetch(args []string) int {
 	}
 	eng := engine.NewWithConfig(*stateDir, engine.Config{
 		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
-		MirrorPrefixes: []string(prefixFlag),
+		MirrorPrefixes: []string(prefixFlag), OverseasHosts: []string(overseasFlag),
 	}, emit)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -144,6 +155,8 @@ func cmdFetch(args []string) int {
 		Proxy: *proxy, Headers: headers.Map(), UserAgent: *ua, Priority: *priority,
 		VerifyResume: *verifyResume, Mirrors: mirrors,
 		Checksum: *checksum, TimeoutMs: *timeoutMs, CleanupOnFailure: *cleanup, AutoMirror: *autoMirror,
+		AutoProxy: *autoProxy,
+		BTFiles:   parseIndexList(*btFilesFlag), BTSeed: *btSeed, BTSeedRatio: *btSeedRatio, BTSeedTimeMs: *btSeedTime,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
@@ -239,6 +252,8 @@ func cmdServe(args []string) int {
 	resume := fs.Bool("resume", false, "resume paused tasks on start")
 	servePrefixes := mirrorFlag{}
 	fs.Var(&servePrefixes, "mirror-prefix", "mirror prefix for autoMirror (repeatable)")
+	serveOverseas := mirrorFlag{}
+	fs.Var(&serveOverseas, "overseas-host", "host suffix routed via proxy when autoProxy (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -256,7 +271,7 @@ func cmdServe(args []string) int {
 
 	eng := engine.NewWithConfig(*stateDir, engine.Config{
 		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
-		MirrorPrefixes: []string(servePrefixes),
+		MirrorPrefixes: []string(servePrefixes), OverseasHosts: []string(serveOverseas),
 	}, func(ev engine.Event) { write(ev) })
 
 	if *resume {
@@ -342,7 +357,7 @@ func cmdServe(args []string) int {
 		case "list":
 			write(map[string]any{"ev": "list", "tasks": eng.ListViews()})
 		case "limit":
-			eng.GlobalLimiter().SetRate(req.Rate)
+			eng.SetGlobalRate(req.Rate)
 			write(map[string]any{"ev": "ok", "op": "limit", "rate": req.Rate})
 		case "shutdown":
 			write(map[string]any{"ev": "ok", "op": "shutdown"})
@@ -409,4 +424,17 @@ func cmdDetect(args []string) int {
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(out)
 	return 0
+}
+
+func parseIndexList(s string) []int {
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []int
+	for _, part := range strings.Split(s, ",") {
+		if n, err := strconv.Atoi(strings.TrimSpace(part)); err == nil && n >= 0 {
+			out = append(out, n)
+		}
+	}
+	return out
 }

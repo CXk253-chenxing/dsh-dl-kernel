@@ -46,7 +46,7 @@ var protocolCatalog = []ProtocolStatus{
 	{ProtocolDASH, true, "DASH VOD（mpd，SegmentTemplate/SegmentList）"},
 	{ProtocolTorrent, true, "BitTorrent .torrent（anacrolix/torrent）"},
 	{ProtocolMagnet, true, "magnet 链接（DHT/tracker）"},
-	{ProtocolED2K, false, "计划：P2"},
+	{ProtocolED2K, true, "ED2K（goed2k / eMule 网络：server + KAD）"},
 	{ProtocolFile, false, "本地文件暂不处理"},
 }
 

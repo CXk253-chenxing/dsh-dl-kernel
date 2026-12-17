@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // Config 是引擎级配置（M1）。
@@ -22,6 +24,8 @@ type Config struct {
 	GlobalRate     int64    // 全局限速（字节/秒），0 不限
 	HostLimit      int      // 每个 host 的最大连接数，<=0 用默认 16
 	MirrorPrefixes []string // AutoMirror 的镜像前缀（如 https://gh-proxy.com/）
+	OverseasHosts  []string // AutoProxy 模式下走代理的域名后缀（空 = DefaultOverseasHosts）
+	ED2KServers    []string // 默认 ED2K 服务器列表
 }
 
 // Engine 是内核的入口：管理任务、事件与状态目录。
@@ -34,6 +38,9 @@ type Engine struct {
 	maxConcurrent  int
 	hostLimit      int
 	mirrorPrefixes []string
+	overseasHosts  []string
+	ed2kServers    []string
+	btGlobal       *rate.Limiter
 
 	hostSemMu sync.Mutex
 	hostSems  map[string]chan struct{}
@@ -68,13 +75,21 @@ func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 		emit = func(Event) {}
 	}
 	e := &Engine{tasks: map[string]*taskState{}, stateDir: stateDir, emit: emit,
-		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit, mirrorPrefixes: cfg.MirrorPrefixes}
+		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit, mirrorPrefixes: cfg.MirrorPrefixes,
+		overseasHosts: cfg.OverseasHosts, ed2kServers: cfg.ED2KServers}
 	if e.hostLimit <= 0 {
 		e.hostLimit = 16
 	}
 	e.hostSems = map[string]chan struct{}{}
 	e.reserved = map[string]string{}
 	e.globalLim = NewLimiter(cfg.GlobalRate)
+	if cfg.GlobalRate > 0 {
+		burst := cfg.GlobalRate / 4
+		if burst < 64<<10 {
+			burst = 64 << 10
+		}
+		e.btGlobal = rate.NewLimiter(rate.Limit(cfg.GlobalRate), int(burst))
+	}
 	_ = os.MkdirAll(e.stateDir, 0o755)
 	e.loadStates()
 	return e
@@ -511,4 +526,25 @@ func (e *Engine) reserveName(ts *taskState) string {
 		return candidate
 	}
 	return base
+}
+
+// SetGlobalRate 同时更新 HTTP 系全局限速器与 BT 的全局 limiter。
+func (e *Engine) SetGlobalRate(limit int64) {
+	e.globalLim.SetRate(limit)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if limit <= 0 {
+		e.btGlobal = nil
+		return
+	}
+	burst := limit / 4
+	if burst < 64<<10 {
+		burst = 64 << 10
+	}
+	if e.btGlobal == nil {
+		e.btGlobal = rate.NewLimiter(rate.Limit(limit), int(burst))
+	} else {
+		e.btGlobal.SetLimit(rate.Limit(limit))
+		e.btGlobal.SetBurst(int(burst))
+	}
 }

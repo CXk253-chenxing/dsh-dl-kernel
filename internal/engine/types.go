@@ -35,6 +35,13 @@ type Options struct {
 	AutoMirror       bool              `json:"autoMirror,omitempty"`
 	BTPeers          []string          `json:"btPeers,omitempty"`      // 手动 peer "host:port"
 	BTListenPort     int               `json:"btListenPort,omitempty"` // 0 = 随机
+	AutoProxy        bool              `json:"autoProxy,omitempty"`    // 境外走代理、境内直连
+	BTFiles          []int             `json:"btFiles,omitempty"`      // 只下载这些文件（默认全部）
+	BTSeed           bool              `json:"btSeed,omitempty"`       // 下载完成后做种
+	BTSeedTimeMs     int64             `json:"btSeedTimeMs,omitempty"` // 做种时长（0=不限，靠 ratio）
+	BTSeedRatio      float64           `json:"btSeedRatio,omitempty"`  // 分享率达到即停（0=默认 1.0）
+	ED2KServers      []string          `json:"ed2kServers,omitempty"`  // ED2K server 列表（空 = 默认）
+	ED2KDHTNodes     []string          `json:"ed2kDhtNodes,omitempty"` // ED2K DHT bootstrap 节点
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。
@@ -70,6 +77,7 @@ type Task struct {
 	LastModified  string     `json:"lastModified,omitempty"`
 	SupportsRange bool       `json:"supportsRange"`
 	Protocol      string     `json:"protocol,omitempty"`
+	Files         []string   `json:"files,omitempty"` // 多文件输出（如 DASH 音视频分离）
 	Downloaded    int64      `json:"downloaded,omitempty"`
 	Segments      []Segment  `json:"segments,omitempty"`
 	Status        Status     `json:"status"`

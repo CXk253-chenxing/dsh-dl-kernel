@@ -1,12 +1,14 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -47,11 +49,22 @@ type mpdRep struct {
 }
 
 type mpdSegTemplate struct {
-	Timescale      int64  `xml:"timescale,attr"`
-	Duration       int64  `xml:"duration,attr"`
-	StartNumber    int64  `xml:"startNumber,attr"`
-	Initialization string `xml:"initialization,attr"`
-	Media          string `xml:"media,attr"`
+	Timescale       int64        `xml:"timescale,attr"`
+	Duration        int64        `xml:"duration,attr"`
+	StartNumber     int64        `xml:"startNumber,attr"`
+	Initialization  string       `xml:"initialization,attr"`
+	Media           string       `xml:"media,attr"`
+	SegmentTimeline *mpdTimeline `xml:"SegmentTimeline"`
+}
+
+type mpdTimeline struct {
+	S []mpdS `xml:"S"`
+}
+
+type mpdS struct {
+	T int64 `xml:"t,attr"`
+	D int64 `xml:"d,attr"`
+	R int64 `xml:"r,attr"`
 }
 
 type mpdSegList struct {
@@ -105,65 +118,150 @@ func isoDurationSeconds(s string) (float64, bool) {
 	return total, true
 }
 
-func dashTemplate(tpl string, rep mpdRep, num int64) (string, error) {
-	if strings.Contains(tpl, "$Time$") || strings.Contains(tpl, "$Time%") {
-		return "", fmt.Errorf("DASH $Time$ templates are not supported yet")
-	}
-	out := strings.ReplaceAll(tpl, "$$", "\x00")
-	out = strings.ReplaceAll(out, "$RepresentationID$", rep.ID)
-	out = strings.ReplaceAll(out, "$Bandwidth$", strconv.FormatInt(rep.Bandwidth, 10))
-	// $Number%0Nd$ 或 $Number$
-	for {
-		i := strings.Index(out, "$Number")
-		if i < 0 {
-			break
+func dashTemplate(tpl string, rep mpdRep, num, timeVal int64) (string, error) {
+	// 逐 token 处理 $...$；支持 $$ 转义
+	var b strings.Builder
+	i := 0
+	for i < len(tpl) {
+		c := tpl[i]
+		if c != '$' {
+			b.WriteByte(c)
+			i++
+			continue
 		}
-		j := strings.IndexByte(out[i+1:], '$')
+		if i+1 < len(tpl) && tpl[i+1] == '$' {
+			b.WriteByte('$')
+			i += 2
+			continue
+		}
+		j := strings.IndexByte(tpl[i+1:], '$')
 		if j < 0 {
-			return "", fmt.Errorf("unterminated $Number$ token")
+			return "", fmt.Errorf("unterminated template token at %q", tpl[i:])
 		}
-		token := out[i : i+1+j+1]
-		fmtSpec := strings.TrimSuffix(strings.TrimPrefix(token, "$Number"), "$")
-		val := strconv.FormatInt(num, 10)
+		token := tpl[i+1 : i+1+j]
+		i = i + 1 + j + 1
+		name := token
+		fmtSpec := ""
+		if k := strings.IndexByte(token, '%'); k >= 0 {
+			name = token[:k]
+			fmtSpec = token[k:]
+		}
+		var val int64
+		valid := true
+		switch name {
+		case "Number":
+			val = num
+		case "Time":
+			val = timeVal
+		case "RepresentationID":
+			b.WriteString(rep.ID)
+			continue
+		case "Bandwidth":
+			val = rep.Bandwidth
+		default:
+			valid = false
+		}
+		if !valid {
+			return "", fmt.Errorf("unsupported DASH template token $%s$", token)
+		}
+		text := strconv.FormatInt(val, 10)
 		if strings.HasPrefix(fmtSpec, "%") && strings.HasSuffix(fmtSpec, "d") {
-			width, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(fmtSpec, "%"), "d"))
-			if err != nil {
-				width = 0
-			}
-			for len(val) < width {
-				val = "0" + val
+			width, werr := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(fmtSpec, "%"), "d"))
+			if werr == nil {
+				for len(text) < width {
+					text = "0" + text
+				}
 			}
 		}
-		out = out[:i] + val + out[i+1+j+1:]
+		b.WriteString(text)
 	}
-	return strings.ReplaceAll(out, "\x00", "$"), nil
+	return b.String(), nil
 }
 
-// parseMPD 解析 DASH 的 MPD，选「最高码率的可下载 Representation」（优先 video）。
-func parseMPD(text, baseURL string) (*dashPlan, error) {
+// resolveSegRefs 计算 SegmentTemplate 的 (number, time) 序列（支持 SegmentTimeline / $Time$）。
+func resolveSegRefs(t *mpdSegTemplate, hasDur bool, durationSecs float64) (nums []int64, times []int64, err error) {
+	start := t.StartNumber
+	if start == 0 {
+		start = 1
+	}
+	if t.SegmentTimeline != nil && len(t.SegmentTimeline.S) > 0 {
+		ts := t.Timescale
+		if ts == 0 {
+			ts = 1
+		}
+		var maxTime int64
+		hasMax := hasDur
+		if hasMax {
+			maxTime = int64(durationSecs * float64(ts))
+		}
+		var cur int64
+		for idx, s := range t.SegmentTimeline.S {
+			if s.T != 0 || (idx == 0 && s.T != 0) {
+				cur = s.T
+			}
+			if s.D <= 0 {
+				return nil, nil, fmt.Errorf("SegmentTimeline S@d missing")
+			}
+			if s.R < 0 {
+				if !hasMax {
+					return nil, nil, fmt.Errorf("SegmentTimeline S@r=-1 requires mediaPresentationDuration")
+				}
+				for cur < maxTime {
+					nums = append(nums, start+int64(len(nums)))
+					times = append(times, cur)
+					cur += s.D
+				}
+				continue
+			}
+			for r := int64(0); r <= s.R; r++ {
+				nums = append(nums, start+int64(len(nums)))
+				times = append(times, cur)
+				cur += s.D
+			}
+		}
+		return nums, times, nil
+	}
+	if t.Duration <= 0 || !hasDur {
+		return nil, nil, fmt.Errorf("cannot determine DASH segment count (need SegmentTimeline, or mediaPresentationDuration + SegmentTemplate@duration)")
+	}
+	ts := t.Timescale
+	if ts == 0 {
+		ts = 1
+	}
+	count := int64(durationSecs*float64(ts)/float64(t.Duration) + 0.999)
+	if count <= 0 {
+		return nil, nil, fmt.Errorf("DASH segment count is zero")
+	}
+	for n := int64(0); n < count; n++ {
+		nums = append(nums, start+n)
+		times = append(times, n*t.Duration)
+	}
+	return nums, times, nil
+}
+
+// parseMPD 返回 (video, audio) 两个 plan（各自可能为 nil），选最高码率的 video/audio。
+func parseMPD(text, baseURL string) (*dashPlan, *dashPlan, error) {
 	var doc mpdDoc
 	if err := xml.Unmarshal([]byte(strings.TrimPrefix(text, "\ufeff")), &doc); err != nil {
-		return nil, fmt.Errorf("invalid MPD: %w", err)
+		return nil, nil, fmt.Errorf("invalid MPD: %w", err)
 	}
 	base := baseURL
 	if doc.BaseURL != "" {
-		u, err := resolveURL(baseURL, strings.TrimSpace(doc.BaseURL))
-		if err != nil {
-			return nil, err
+		if u, err := resolveURL(baseURL, strings.TrimSpace(doc.BaseURL)); err == nil {
+			base = u
 		}
-		base = u
 	}
 	durationSecs, hasDur := isoDurationSeconds(doc.Duration)
 
-	type candidate struct {
-		rep       mpdRep
-		base      string
-		tmpl      *mpdSegTemplate
-		list      *mpdSegList
-		isVideo   bool
-		bandwidth int64
+	type cand struct {
+		rep  mpdRep
+		base string
+		tmpl *mpdSegTemplate
+		list *mpdSegList
+		kind string
+		bw   int64
 	}
-	best := (*candidate)(nil)
+	var all []cand
 	for _, p := range doc.Periods {
 		pbase := base
 		if p.BaseURL != "" {
@@ -178,7 +276,15 @@ func parseMPD(text, baseURL string) (*dashPlan, error) {
 					abase = u
 				}
 			}
-			isVideo := strings.Contains(strings.ToLower(as.MimeType), "video") || strings.EqualFold(as.ContentType, "video")
+			kind := "other"
+			mt := strings.ToLower(as.MimeType)
+			ct := strings.ToLower(as.ContentType)
+			switch {
+			case strings.Contains(mt, "video") || ct == "video":
+				kind = "video"
+			case strings.Contains(mt, "audio") || ct == "audio":
+				kind = "audio"
+			}
 			for _, rep := range as.Representations {
 				rbase := abase
 				if rep.BaseURL != "" {
@@ -197,90 +303,115 @@ func parseMPD(text, baseURL string) (*dashPlan, error) {
 				if tmpl == nil && list == nil {
 					continue
 				}
-				c := candidate{rep: rep, base: rbase, tmpl: tmpl, list: list, isVideo: isVideo, bandwidth: rep.Bandwidth}
-				if best == nil || (c.isVideo && !best.isVideo) || (c.isVideo == best.isVideo && c.bandwidth > best.bandwidth) {
-					cc := c
-					best = &cc
+				all = append(all, cand{rep: rep, base: rbase, tmpl: tmpl, list: list, kind: kind, bw: rep.Bandwidth})
+			}
+		}
+	}
+	if len(all) == 0 {
+		return nil, nil, fmt.Errorf("MPD has no downloadable representation (need SegmentTemplate or SegmentList)")
+	}
+	var bestVideo, bestAudio, bestAny *cand
+	for i := range all {
+		c := &all[i]
+		switch c.kind {
+		case "video":
+			if bestVideo == nil || c.bw > bestVideo.bw {
+				bestVideo = c
+			}
+		case "audio":
+			if bestAudio == nil || c.bw > bestAudio.bw {
+				bestAudio = c
+			}
+		}
+		if bestAny == nil || c.bw > bestAny.bw {
+			bestAny = c
+		}
+	}
+	build := func(c *cand) (*dashPlan, error) {
+		if c == nil {
+			return nil, nil
+		}
+		resolve := func(ref string) (string, error) { return resolveURL(c.base, ref) }
+		plan := &dashPlan{}
+		switch {
+		case c.list != nil:
+			if c.list.Init != nil && c.list.Init.SourceURL != "" {
+				u, err := resolve(c.list.Init.SourceURL)
+				if err != nil {
+					return nil, err
 				}
+				plan.initURI = u
 			}
+			for _, su := range c.list.URLs {
+				if su.Media == "" {
+					continue
+				}
+				u, err := resolve(su.Media)
+				if err != nil {
+					return nil, err
+				}
+				plan.segments = append(plan.segments, u)
+			}
+		case c.tmpl != nil:
+			t := c.tmpl
+			if t.Initialization != "" {
+				initRef, err := dashTemplate(t.Initialization, c.rep, 1, 0)
+				if err != nil {
+					return nil, err
+				}
+				u, err := resolve(initRef)
+				if err != nil {
+					return nil, err
+				}
+				plan.initURI = u
+			}
+			if t.Media == "" {
+				return nil, fmt.Errorf("SegmentTemplate missing media attribute")
+			}
+			nums, times, rerr := resolveSegRefs(t, hasDur, durationSecs)
+			if rerr != nil {
+				return nil, rerr
+			}
+			for i := range nums {
+				ref, derr := dashTemplate(t.Media, c.rep, nums[i], times[i])
+				if derr != nil {
+					return nil, derr
+				}
+				u, uerr := resolve(ref)
+				if uerr != nil {
+					return nil, uerr
+				}
+				plan.segments = append(plan.segments, u)
+			}
+		}
+		if len(plan.segments) == 0 {
+			return nil, fmt.Errorf("MPD produced no segments")
+		}
+		return plan, nil
+	}
+	var vp, ap *dashPlan
+	var err error
+	if bestVideo != nil {
+		if vp, err = build(bestVideo); err != nil {
+			return nil, nil, err
 		}
 	}
-	if best == nil {
-		return nil, fmt.Errorf("MPD has no downloadable representation (need SegmentTemplate or SegmentList)")
-	}
-	resolve := func(ref string) (string, error) {
-		return resolveURL(best.base, ref)
-	}
-	plan := &dashPlan{}
-	switch {
-	case best.list != nil:
-		if best.list.Init != nil && best.list.Init.SourceURL != "" {
-			u, err := resolve(best.list.Init.SourceURL)
-			if err != nil {
-				return nil, err
-			}
-			plan.initURI = u
-		}
-		for _, su := range best.list.URLs {
-			if su.Media == "" {
-				continue
-			}
-			u, err := resolve(su.Media)
-			if err != nil {
-				return nil, err
-			}
-			plan.segments = append(plan.segments, u)
-		}
-	case best.tmpl != nil:
-		t := best.tmpl
-		if t.Initialization != "" {
-			initRef, err := dashTemplate(t.Initialization, best.rep, 1)
-			if err != nil {
-				return nil, err
-			}
-			u, err := resolve(initRef)
-			if err != nil {
-				return nil, err
-			}
-			plan.initURI = u
-		}
-		if t.Media == "" {
-			return nil, fmt.Errorf("SegmentTemplate missing media attribute")
-		}
-		start := t.StartNumber
-		if start == 0 {
-			start = 1
-		}
-		var count int64
-		if t.Duration > 0 && hasDur {
-			ts := t.Timescale
-			if ts == 0 {
-				ts = 1
-			}
-			count = int64(durationSecs*float64(ts)/float64(t.Duration) + 0.999)
-		}
-		if count <= 0 {
-			return nil, fmt.Errorf("cannot determine DASH segment count (need mediaPresentationDuration and SegmentTemplate@duration)")
-		}
-		for n := int64(0); n < count; n++ {
-			ref, err := dashTemplate(t.Media, best.rep, start+n)
-			if err != nil {
-				return nil, err
-			}
-			u, err := resolve(ref)
-			if err != nil {
-				return nil, err
-			}
-			plan.segments = append(plan.segments, u)
+	if bestAudio != nil {
+		if ap, err = build(bestAudio); err != nil {
+			return nil, nil, err
 		}
 	}
-	if len(plan.segments) == 0 {
-		return nil, fmt.Errorf("MPD produced no segments")
+	if vp == nil && ap == nil {
+		// 只有 other 类型的 AdaptationSet：用码率最高的一条
+		if vp, err = build(bestAny); err != nil {
+			return nil, nil, err
+		}
 	}
-	return plan, nil
+	return vp, ap, nil
 }
 
-// downloadDASH 下载 DASH（单 AdaptationSet 的 VOD）：init + 分片并发下载后拼接。
+// downloadDASH 下载 DASH（VOD）：单轨走原流程；有 audio+video 两条 AdaptationSet 时
+// 两轨都下，优先用 ffmpeg 合成一个 mp4，否则保留 <base>.video.mp4 / <base>.audio.m4a。
 func (e *Engine) downloadDASH(ctx context.Context, ts *taskState, opts Options) error {
 	ts.mu.Lock()
 	rawURL := ts.task.URL
@@ -299,40 +430,160 @@ func (e *Engine) downloadDASH(ctx context.Context, ts *taskState, opts Options) 
 	if err != nil {
 		return err
 	}
-	plan, err := parseMPD(text, finalURL)
+	video, audio, err := parseMPD(text, finalURL)
 	if err != nil {
 		return err
 	}
-	if name == "" {
-		base := path.Base(finalURL)
-		base = strings.TrimSuffix(base, path.Ext(base))
+
+	// 单轨：原有流程
+	if video == nil || audio == nil {
+		plan := video
+		if plan == nil {
+			plan = audio
+		}
+		if name == "" {
+			base := path.Base(finalURL)
+			base = strings.TrimSuffix(base, path.Ext(base))
+			if base == "" || base == "." || base == "/" {
+				base = "video"
+			}
+			name = base + ".mp4"
+		}
+		finalPath := filepath.Join(dir, name)
+		partPath := finalPath + ".part"
+		ts.mu.Lock()
+		ts.task.Name = name
+		ts.task.Protocol = string(ProtocolDASH)
+		ts.done = 0
+		ts.mu.Unlock()
+
+		workDir, err := os.MkdirTemp(dir, ".dash-*")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(workDir)
+		stop := e.startProgressTicker(ts)
+		defer stop()
+		total, err := e.dashPlanToFile(ctx, ts, opts, client, plan, workDir, partPath)
+		if err != nil {
+			return err
+		}
+		ts.mu.Lock()
+		ts.task.Total = total
+		ts.done = total
+		ts.mu.Unlock()
+		return e.finalizeFile(ts, mustOpenW(partPath), opts, partPath, finalPath)
+	}
+
+	// 双轨（video + audio）
+	base := name
+	if base == "" {
+		b := path.Base(finalURL)
+		base = strings.TrimSuffix(b, path.Ext(b))
 		if base == "" || base == "." || base == "/" {
 			base = "video"
 		}
-		name = base + ".mp4"
 	}
-	finalPath := filepath.Join(dir, name)
-	partPath := finalPath + ".part"
-	ts.mu.Lock()
-	ts.task.Name = name
-	ts.task.Protocol = string(ProtocolDASH)
-	ts.done = 0
-	ts.mu.Unlock()
-
-	uris := make([]string, 0, len(plan.segments)+1)
-	if plan.initURI != "" {
-		uris = append(uris, plan.initURI)
-	}
-	uris = append(uris, plan.segments...)
-
-	workDir, err := os.MkdirTemp(dir, ".dash-*")
+	baseNoExt := strings.TrimSuffix(base, filepath.Ext(base))
+	workDir, err := os.MkdirTemp(dir, ".dash-av-*")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(workDir)
 
-	stopProgress := e.startProgressTicker(ts)
-	defer stopProgress()
+	ts.mu.Lock()
+	ts.task.Protocol = string(ProtocolDASH)
+	ts.done = 0
+	ts.mu.Unlock()
+	stop := e.startProgressTicker(ts)
+	defer stop()
+
+	vPath := filepath.Join(workDir, "video.tmp")
+	aPath := filepath.Join(workDir, "audio.tmp")
+	vBytes, err := e.dashPlanToFile(ctx, ts, opts, client, video, workDir, vPath)
+	if err != nil {
+		return err
+	}
+	aBytes, err := e.dashPlanToFile(ctx, ts, opts, client, audio, workDir, aPath)
+	if err != nil {
+		return err
+	}
+	totalBytes := vBytes + aBytes
+	ts.mu.Lock()
+	ts.task.Total = totalBytes
+	ts.done = totalBytes
+	ts.mu.Unlock()
+
+	// 优先 ffmpeg 合成
+	if ffmpeg, lerr := exec.LookPath("ffmpeg"); lerr == nil {
+		intro := filepath.Join(dir, baseNoExt+".mp4")
+		cmd := exec.CommandContext(ctx, ffmpeg, "-y", "-i", vPath, "-i", aPath, "-c", "copy", "-movflags", "+faststart", intro)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if cerr := cmd.Run(); cerr == nil {
+			if st, serr := os.Stat(intro); serr == nil {
+				ts.mu.Lock()
+				ts.task.Name = baseNoExt + ".mp4"
+				ts.task.Total = st.Size()
+				ts.done = st.Size()
+				ts.task.Files = nil
+				ts.mu.Unlock()
+				if raw := opts.Checksum; raw != "" {
+					if spec, perr := parseChecksum(raw); perr == nil {
+						if verr := verifyChecksum(intro, spec); verr != nil {
+							return verr
+						}
+						ok := true
+						ts.mu.Lock()
+						ts.task.Verified = &ok
+						ts.mu.Unlock()
+					}
+				}
+				return nil
+			}
+		}
+	}
+
+	// 没有 ffmpeg（或合成失败）：保留分离的两条轨
+	vFinal := filepath.Join(dir, baseNoExt+".video.mp4")
+	aFinal := filepath.Join(dir, baseNoExt+".audio.m4a")
+	if err := os.Rename(vPath, vFinal); err != nil {
+		return err
+	}
+	if err := os.Rename(aPath, aFinal); err != nil {
+		return err
+	}
+	ts.mu.Lock()
+	ts.task.Name = baseNoExt + ".video.mp4"
+	ts.task.Files = []string{vFinal, aFinal}
+	ts.mu.Unlock()
+	return nil
+}
+
+func mustOpenW(path string) *os.File {
+	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		// 返回一个空文件对象，让上层 finalize 失败时给出明确错误
+		f, _ = os.OpenFile(os.DevNull, os.O_RDWR, 0o644)
+	}
+	return f
+}
+
+// dashPlanToFile 下载一个 DASH plan 的所有分片并拼接到 outPath，返回字节数（同时累加 ts.done）。
+func (e *Engine) dashPlanToFile(ctx context.Context, ts *taskState, opts Options, client *http.Client, plan *dashPlan, workDir, outPath string) (int64, error) {
+	uris := make([]string, 0, len(plan.segments)+1)
+	if plan.initURI != "" {
+		uris = append(uris, plan.initURI)
+	}
+	uris = append(uris, plan.segments...)
+	if len(uris) == 0 {
+		return 0, fmt.Errorf("empty DASH plan")
+	}
+	partDir, err := os.MkdirTemp(workDir, "segs-*")
+	if err != nil {
+		return 0, err
+	}
+	defer os.RemoveAll(partDir)
 
 	var next int64 = -1
 	var wg sync.WaitGroup
@@ -371,7 +622,7 @@ func (e *Engine) downloadDASH(ctx context.Context, ts *taskState, opts Options) 
 					mu.Unlock()
 					return
 				}
-				if werr := os.WriteFile(filepath.Join(workDir, fmt.Sprintf("%06d.seg", i)), data, 0o644); werr != nil {
+				if werr := os.WriteFile(filepath.Join(partDir, fmt.Sprintf("%06d.seg", i)), data, 0o644); werr != nil {
 					mu.Lock()
 					if firstErr == nil {
 						firstErr = werr
@@ -387,33 +638,30 @@ func (e *Engine) downloadDASH(ctx context.Context, ts *taskState, opts Options) 
 	}
 	wg.Wait()
 	if firstErr != nil {
-		return firstErr
+		return 0, firstErr
 	}
-
-	out, err := os.OpenFile(partPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
+	out, err := os.OpenFile(outPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o644)
 	if err != nil {
-		return err
+		return 0, err
 	}
+	defer out.Close()
 	var total int64
 	for i := 0; i < len(uris); i++ {
-		f, oerr := os.Open(filepath.Join(workDir, fmt.Sprintf("%06d.seg", i)))
+		f, oerr := os.Open(filepath.Join(partDir, fmt.Sprintf("%06d.seg", i)))
 		if oerr != nil {
-			_ = out.Close()
-			return oerr
+			return 0, oerr
 		}
 		n, cerr := io.Copy(out, f)
 		_ = f.Close()
 		if cerr != nil {
-			_ = out.Close()
-			return cerr
+			return 0, cerr
 		}
 		total += n
 	}
-	ts.mu.Lock()
-	ts.task.Total = total
-	ts.done = total
-	ts.mu.Unlock()
-	return e.finalizeFile(ts, out, opts, partPath, finalPath)
+	if err := out.Sync(); err != nil {
+		return 0, err
+	}
+	return total, nil
 }
 
 // fetchSmall 带重试的整段 GET。
