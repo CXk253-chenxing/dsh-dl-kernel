@@ -345,29 +345,70 @@ func (e *Engine) run(ts *taskState, ctx context.Context, cancel context.CancelFu
 	go e.schedule()
 }
 
-// Pause 暂停任务（保留已下载数据）。
+// Pause 暂停任务（保留已下载数据）。已结束的任务返回错误；已暂停则幂等。
 func (e *Engine) Pause(id string) error {
 	ts := e.get(id)
 	if ts == nil {
 		return fmt.Errorf("task %s not found", id)
 	}
 	ts.mu.Lock()
+	switch ts.task.Status {
+	case StatusCompleted, StatusFailed, StatusCanceled:
+		st := ts.task.Status
+		ts.mu.Unlock()
+		return fmt.Errorf("task %s status is %s, cannot pause", id, st)
+	case StatusPaused:
+		ts.mu.Unlock()
+		return nil
+	case StatusQueued:
+		// 排队中还没起 goroutine：直接记为暂停
+		ts.paused = true
+		ts.task.Status = StatusPaused
+		ts.mu.Unlock()
+		e.saveState(ts)
+		e.emitEvent(Event{Type: "state", ID: id, Status: StatusPaused})
+		return nil
+	}
 	ts.paused = true
+	cancel := ts.cancel
 	ts.mu.Unlock()
-	ts.cancel()
+	if cancel != nil {
+		cancel()
+	}
 	return nil
 }
 
-// Cancel 取消任务。
+// Cancel 取消任务：保留 .part；已结束的任务返回错误；已暂停/排队中的直接置为已取消。
 func (e *Engine) Cancel(id string) error {
 	ts := e.get(id)
 	if ts == nil {
 		return fmt.Errorf("task %s not found", id)
 	}
 	ts.mu.Lock()
+	switch ts.task.Status {
+	case StatusCompleted, StatusFailed:
+		st := ts.task.Status
+		ts.mu.Unlock()
+		return fmt.Errorf("task %s status is %s, cannot cancel", id, st)
+	case StatusCanceled:
+		ts.mu.Unlock()
+		return nil
+	case StatusPaused, StatusQueued:
+		ts.canceled = true
+		ts.paused = false
+		ts.task.Status = StatusCanceled
+		ts.mu.Unlock()
+		e.saveState(ts)
+		e.emitEvent(Event{Type: "state", ID: id, Status: StatusCanceled})
+		go e.schedule()
+		return nil
+	}
 	ts.canceled = true
+	cancel := ts.cancel
 	ts.mu.Unlock()
-	ts.cancel()
+	if cancel != nil {
+		cancel()
+	}
 	return nil
 }
 

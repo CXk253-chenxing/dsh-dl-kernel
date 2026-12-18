@@ -539,3 +539,58 @@ func TestMetalink(t *testing.T) {
 		t.Fatal("content mismatch")
 	}
 }
+
+func TestPauseCancelTerminalValidation(t *testing.T) {
+	srv := rangeServer(makePayload(64<<10), `"x"`, true)
+	defer srv.Close()
+	dir := t.TempDir()
+	eng := New(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	task, _ := eng.Add(srv.URL+"/f.bin", Options{Dir: dir, Connections: 2, MinSegmentSize: 16 << 10})
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil || done.Status != StatusCompleted {
+		t.Fatalf("setup failed: %v %v", err, done)
+	}
+	if err := eng.Pause(task.ID); err == nil {
+		t.Fatal("pause on completed task should fail")
+	}
+	if err := eng.Cancel(task.ID); err == nil {
+		t.Fatal("cancel on completed task should fail")
+	}
+	// 已暂停 → cancel 应直接变成 canceled（不再挂着 paused）
+	data := makePayload(512 << 10)
+	limitSrv := rangeServer(data, `"y"`, true)
+	defer limitSrv.Close()
+	task2, _ := eng.Add(limitSrv.URL+"/g.bin", Options{Dir: dir, Connections: 2, MinSegmentSize: 64 << 10, SpeedLimit: 30000})
+	time.Sleep(500 * time.Millisecond)
+	if err := eng.Pause(task2.ID); err != nil {
+		t.Fatalf("pause: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	view := eng.ListViews()
+	var st Status
+	for _, v := range view {
+		if v.ID == task2.ID {
+			st = v.Status
+		}
+	}
+	if st != StatusPaused {
+		t.Fatalf("expected paused after pause, got %s", st)
+	}
+	if err := eng.Cancel(task2.ID); err != nil {
+		t.Fatalf("cancel paused: %v", err)
+	}
+	view = eng.ListViews()
+	for _, v := range view {
+		if v.ID == task2.ID {
+			st = v.Status
+		}
+	}
+	if st != StatusCanceled {
+		t.Fatalf("expected canceled after cancel paused, got %s", st)
+	}
+	if err := eng.Retry(task2.ID); err != nil {
+		t.Fatalf("retry canceled: %v", err)
+	}
+}
