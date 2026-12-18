@@ -2,6 +2,16 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M6.3：ED2K 真正可用（server.met + KAD 引导）
+
+- 问题：`goed2k` 的 DHT 默认**没有引导节点**，日志 `dht source search skipped: no bootstrap nodes`；内置默认 ED2K 服务器里只有 1 个可连
+- 修复：下载时自动拉
+  - `https://upd.emule-security.org/server.met` → `ConnectServerMet()`（失败回退内置默认服务器）
+  - `https://upd.emule-security.org/nodes.dat` → `LoadDHTNodesDat()`（KAD 引导，实测 live nodes ≈45 / known ≈161）
+  - 可用 `Options.ED2KServerMetURL` / `Options.ED2KNodesDatURL` 覆盖；显式 `ED2KServers` 时不拉 server.met
+- `cmd/ed2kdebug`：连服务器 + 拉 nodes.dat + 打印 peer/DHT 状态的排查小工具
+- 实测：goed2k 集成测试里的 434,885 字节 EPUB 链接，**45s 完整下载**（3 个真实 peer，server+dht 找到），MD5 = `edc6bfb8…` 与测试值一致
+
 ## M6.2：默认传输改为 HTTP/1.1（实测）
 
 - 家庭网络实测（npmmirror 27.8MB，16 连接）：**HTTP/2 9.1 MB/s，HTTP/1.1 12.8 MB/s**，Node 旧引擎 ~13.4 MB/s，aria2 波动大（2.4–13.4）。

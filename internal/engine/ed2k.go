@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,36 @@ import (
 var DefaultED2KServers = []string{
 	"176.123.5.89:4725",
 	"45.82.80.155:5687",
+}
+
+// 默认从 eMule-security 的更新地址拉 server.met 与 KAD nodes.dat（ED2K 需要有源可查）。
+const (
+	DefaultED2KServerMetURL = "https://upd.emule-security.org/server.met"
+	DefaultED2KNodesDatURL  = "https://upd.emule-security.org/nodes.dat"
+)
+
+// fetchToFile 用任务 client/headers 下载小文件到本地（server.met / nodes.dat 用）。
+func (e *Engine) fetchToFile(ctx context.Context, rawURL, dst string, opts Options, client *http.Client) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	applyHeaders(req, opts)
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("fetch %s: HTTP %d", rawURL, resp.StatusCode)
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = io.Copy(f, io.LimitReader(resp.Body, 16<<20))
+	return err
 }
 
 // downloadED2K 用 goed2k（eMule 网络客户端库）下载 ed2k:// 链接。
@@ -45,15 +77,40 @@ func (e *Engine) downloadED2K(ctx context.Context, ts *taskState, opts Options) 
 		client.Close()
 	}()
 
+	tmpDir, _ := os.MkdirTemp("", "dsh-dl-ed2k-*")
+	defer os.RemoveAll(tmpDir)
+	httpClient := e.clientFor(opts)
+
 	servers := opts.ED2KServers
 	if len(servers) == 0 {
 		servers = e.ed2kServers
 	}
-	if len(servers) == 0 {
-		servers = DefaultED2KServers
-	}
 	if len(servers) > 0 {
 		_ = client.ConnectServers(servers...)
+	} else {
+		// 没显式给服务器 → 拉 server.met 连接；失败再用内置默认
+		metURL := opts.ED2KServerMetURL
+		if metURL == "" {
+			metURL = DefaultED2KServerMetURL
+		}
+		metPath := filepath.Join(tmpDir, "server.met")
+		if ferr := e.fetchToFile(ctx, metURL, metPath, opts, httpClient); ferr == nil {
+			if cerr := client.ConnectServerMet(metPath); cerr != nil {
+				_ = client.ConnectServers(DefaultED2KServers...)
+			}
+		} else {
+			_ = client.ConnectServers(DefaultED2KServers...)
+		}
+	}
+
+	// KAD：拉 nodes.dat 作为 DHT 引导节点（没有它 DHT 搜源会被跳过）
+	nodesURL := opts.ED2KNodesDatURL
+	if nodesURL == "" {
+		nodesURL = DefaultED2KNodesDatURL
+	}
+	nodesPath := filepath.Join(tmpDir, "nodes.dat")
+	if ferr := e.fetchToFile(ctx, nodesURL, nodesPath, opts, httpClient); ferr == nil {
+		_ = client.LoadDHTNodesDat(nodesPath)
 	}
 	if len(opts.ED2KDHTNodes) > 0 {
 		_ = client.AddDHTBootstrapNodes(opts.ED2KDHTNodes...)
