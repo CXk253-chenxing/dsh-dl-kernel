@@ -45,6 +45,7 @@ type Options struct {
 	HTTP2            bool              `json:"http2,omitempty"`            // 允许 HTTP/2（默认 HTTP/1.1：并发 Range 更快）
 	ED2KServerMetURL string            `json:"ed2kServerMetURL,omitempty"` // 默认 upd.emule-security.org/server.met
 	ED2KNodesDatURL  string            `json:"ed2kNodesDatURL,omitempty"`  // 默认 upd.emule-security.org/nodes.dat
+	MaxBandwidth     int64             `json:"maxBandwidth,omitempty"`     // HLS 选码率/DASH 选表示时的带宽上限（bps，0=最高）
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。

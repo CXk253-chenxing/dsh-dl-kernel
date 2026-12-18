@@ -809,7 +809,7 @@ func (e *Engine) segmentOnce(ctx context.Context, ts *taskState, index int, rawU
 			}
 			return retryable("%v", verr)
 		}
-		return e.readSegment(ctx, ts, index, resp.Body, start, seg.End, fh)
+		return e.readSegment(ctx, ts, index, newIdleTimeoutReader(resp.Body, DefaultIdleTimeout), start, seg.End, fh)
 	case http.StatusOK:
 		if seg.Done > 0 {
 			// If-Range 校验失败，服务器返回了完整内容：丢弃该段进度重来

@@ -153,7 +153,17 @@ func (e *Engine) downloadFTP(ctx context.Context, ts *taskState, opts Options) e
 			stop()
 			return err
 		}
+		// ctx 取消时关闭数据流，避免服务器卡住时 Read 永远阻塞
+		streamDone := make(chan struct{})
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = r.Close()
+			case <-streamDone:
+			}
+		}()
 		_, cerr := e.copyToFile(ctx, ts, fh, r, offset)
+		close(streamDone)
 		_ = r.Close()
 		stop()
 		if cerr != nil {

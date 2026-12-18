@@ -2,6 +2,16 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M6.4：全量实测修复（非 VPN 家庭网络）
+
+- **HLS/DASH/HTTP 分片读取加空闲超时**（`DefaultIdleTimeout=45s`）：某分片连接卡死时不再永久阻塞（实测 HLS Mux 源 63/64 分片卡住 >280s）；
+  空闲超时后关连接 → 走重试逻辑。修后同源 4s 完成 21.4MB
+- **FTP 取消响应**：ctx 取消时关闭数据流（之前 `Retr` 数据流 Read 卡住时取消无效）
+- **`--max-bandwidth`（`Options.MaxBandwidth`）**：HLS 主清单选变体 / DASH 选表示的带宽上限（0=最高；全超限时取最低），带单测
+- CLI 直播进度改为显示"已下载 N（总长未知）"
+- 全量实测（关 VPN）：HTTP+sha256、Metalink 双镜像、FTP、SFTP、HLS VOD（Mux）、HLS live、DASH A/V（Akamai SegmentTemplate + ffmpeg mux）、
+  BT、ED2K（EPUB 39s 完成）、多源镜像、自动镜像、暂停续传 + sha、全局限速、批量、AutoProxy（境外走代理/境内直连/强制代理）全部通过
+
 ## M6.3：ED2K 真正可用（server.met + KAD 引导）
 
 - 问题：`goed2k` 的 DHT 默认**没有引导节点**，日志 `dht source search skipped: no bootstrap nodes`；内置默认 ED2K 服务器里只有 1 个可连

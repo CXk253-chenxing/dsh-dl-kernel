@@ -252,7 +252,7 @@ func resolveSegRefs(t *mpdSegTemplate, hasDur bool, durationSecs float64) (nums 
 }
 
 // parseMPD 返回 (video, audio) 两个 plan（各自可能为 nil），选最高码率的 video/audio。
-func parseMPD(text, baseURL string) (*dashPlan, *dashPlan, error) {
+func parseMPD(text, baseURL string, maxBW int64) (*dashPlan, *dashPlan, error) {
 	var doc mpdDoc
 	if err := xml.Unmarshal([]byte(strings.TrimPrefix(text, "\ufeff")), &doc); err != nil {
 		return nil, nil, fmt.Errorf("invalid MPD: %w", err)
@@ -331,20 +331,39 @@ func parseMPD(text, baseURL string) (*dashPlan, *dashPlan, error) {
 	if len(all) == 0 {
 		return nil, nil, fmt.Errorf("MPD has no downloadable representation (need SegmentTemplate or SegmentList)")
 	}
+	// better 在候选里选一个：默认取最高带宽；设了上限则取 ≤ 上限中最高的，都超限取最低的
+	better := func(cur, c *cand) bool {
+		if cur == nil {
+			return true
+		}
+		if maxBW <= 0 {
+			return c.bw > cur.bw
+		}
+		curOK, cOK := cur.bw <= maxBW, c.bw <= maxBW
+		switch {
+		case cOK && !curOK:
+			return true
+		case cOK && curOK:
+			return c.bw > cur.bw
+		case !cOK && !curOK:
+			return c.bw < cur.bw
+		}
+		return false
+	}
 	var bestVideo, bestAudio, bestAny *cand
 	for i := range all {
 		c := &all[i]
 		switch c.kind {
 		case "video":
-			if bestVideo == nil || c.bw > bestVideo.bw {
+			if better(bestVideo, c) {
 				bestVideo = c
 			}
 		case "audio":
-			if bestAudio == nil || c.bw > bestAudio.bw {
+			if better(bestAudio, c) {
 				bestAudio = c
 			}
 		}
-		if bestAny == nil || c.bw > bestAny.bw {
+		if better(bestAny, c) {
 			bestAny = c
 		}
 	}
@@ -453,7 +472,7 @@ func (e *Engine) downloadDASH(ctx context.Context, ts *taskState, opts Options) 
 	if err != nil {
 		return err
 	}
-	video, audio, err := parseMPD(text, finalURL)
+	video, audio, err := parseMPD(text, finalURL, opts.MaxBandwidth)
 	if err != nil {
 		return err
 	}
@@ -703,7 +722,7 @@ func (e *Engine) fetchSmall(ctx context.Context, rawURL string, opts Options, cl
 		if derr != nil {
 			lastErr = retryable("%v", derr)
 		} else {
-			body, berr := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+			body, berr := io.ReadAll(io.LimitReader(newIdleTimeoutReader(resp.Body, DefaultIdleTimeout), 512<<20))
 			_ = resp.Body.Close()
 			if berr != nil {
 				lastErr = retryable("%v", berr)

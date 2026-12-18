@@ -109,6 +109,7 @@ func cmdFetch(args []string) int {
 	btSeedRatio := fs.Float64("seed-ratio", 0, "stop seeding at this ratio (default 1.0)")
 	btSeedTime := fs.Int64("seed-time", 0, "max seeding time in ms (0 = no time limit)")
 	http2 := fs.Bool("http2", false, "allow HTTP/2 (default is HTTP/1.1, faster for parallel ranges)")
+	maxBW := fs.Int64("max-bandwidth", 0, "HLS variant / DASH representation bandwidth cap in bps (0 = highest)")
 	autoMirror := fs.Bool("mirror-auto", false, "auto-generate mirror candidates from --mirror-prefix")
 	prefixFlag := mirrorFlag{}
 	fs.Var(&prefixFlag, "mirror-prefix", "mirror prefix for --mirror-auto (repeatable)")
@@ -138,6 +139,9 @@ func cmdFetch(args []string) int {
 		if ev.Type == "progress" && ev.Total > 0 {
 			pct := float64(ev.Done) * 100 / float64(ev.Total)
 			fmt.Fprintf(os.Stderr, "\r%5.1f%%  %10d / %-10d  %s/s", pct, ev.Done, ev.Total, humanBytes(int64(ev.Speed)))
+		} else if ev.Type == "progress" && ev.Done > 0 {
+			// 直播 HLS / 未知总长：只有已下载量
+			fmt.Fprintf(os.Stderr, "\r已下载 %10d  %s/s（总长未知）", ev.Done, humanBytes(int64(ev.Speed)))
 		}
 		if ev.Type == "state" {
 			fmt.Fprintf(os.Stderr, "\n状态: %s\n", ev.Status)
@@ -158,7 +162,7 @@ func cmdFetch(args []string) int {
 		Checksum: *checksum, TimeoutMs: *timeoutMs, CleanupOnFailure: *cleanup, AutoMirror: *autoMirror,
 		AutoProxy: *autoProxy,
 		BTFiles:   parseIndexList(*btFilesFlag), BTSeed: *btSeed, BTSeedRatio: *btSeedRatio, BTSeedTimeMs: *btSeedTime,
-		HTTP2: *http2,
+		HTTP2: *http2, MaxBandwidth: *maxBW,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)

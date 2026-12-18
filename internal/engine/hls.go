@@ -185,10 +185,13 @@ func parseHLSAttrs(s string) map[string]string {
 }
 
 // resolveHLSVariant 若为 master playlist，选最高 BANDWIDTH 的 variant 并返回其 URL；否则返回空串。
-func resolveHLSVariant(text, baseURL string) (string, bool) {
+func resolveHLSVariant(text, baseURL string, maxBW int64) (string, bool) {
 	lines := strings.Split(text, "\n")
-	best := ""
-	bestBW := int64(-1)
+	type variant struct {
+		u  string
+		bw int64
+	}
+	var vs []variant
 	for i := 0; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 		if !strings.HasPrefix(line, "#EXT-X-STREAM-INF:") {
@@ -196,20 +199,37 @@ func resolveHLSVariant(text, baseURL string) (string, bool) {
 		}
 		attrs := parseHLSAttrs(strings.TrimPrefix(line, "#EXT-X-STREAM-INF:"))
 		bw, _ := strconv.ParseInt(attrs["BANDWIDTH"], 10, 64)
-		// 下一行非注释
 		for j := i + 1; j < len(lines); j++ {
 			next := strings.TrimSpace(lines[j])
 			if next == "" || strings.HasPrefix(next, "#") {
 				continue
 			}
-			u, err := resolveURL(baseURL, next)
-			if err == nil && bw > bestBW {
-				best, bestBW = u, bw
+			if u, err := resolveURL(baseURL, next); err == nil {
+				vs = append(vs, variant{u: u, bw: bw})
 			}
 			break
 		}
 	}
-	return best, best != ""
+	if len(vs) == 0 {
+		return "", false
+	}
+	best := vs[0]
+	for _, v := range vs[1:] {
+		if maxBW > 0 {
+			curOK, newOK := best.bw <= maxBW, v.bw <= maxBW
+			switch {
+			case newOK && !curOK:
+				best = v
+			case newOK && curOK && v.bw > best.bw:
+				best = v
+			case !newOK && !curOK && v.bw < best.bw:
+				best = v
+			}
+		} else if v.bw > best.bw {
+			best = v
+		}
+	}
+	return best.u, true
 }
 
 func aesDecryptCBC(data, key, iv []byte) ([]byte, error) {
@@ -257,7 +277,7 @@ func (e *Engine) downloadHLS(ctx context.Context, ts *taskState, opts Options) e
 	if err != nil {
 		return err
 	}
-	if variant, isMaster := resolveHLSVariant(text, finalURL); isMaster {
+	if variant, isMaster := resolveHLSVariant(text, finalURL, opts.MaxBandwidth); isMaster {
 		text, finalURL, err = e.fetchText(ctx, variant, opts, client)
 		if err != nil {
 			return err
@@ -473,7 +493,7 @@ func (e *Engine) hlsSegmentBytes(ctx context.Context, opts Options, client *http
 		if derr != nil {
 			lastErr = retryable("%v", derr)
 		} else {
-			body, berr := io.ReadAll(io.LimitReader(resp.Body, 512<<20))
+			body, berr := io.ReadAll(io.LimitReader(newIdleTimeoutReader(resp.Body, DefaultIdleTimeout), 512<<20))
 			_ = resp.Body.Close()
 			if berr != nil {
 				lastErr = retryable("%v", berr)

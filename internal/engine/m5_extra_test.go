@@ -113,3 +113,44 @@ func TestAutoProxyRouting(t *testing.T) {
 		t.Fatal("non-auto proxy should proxy everything")
 	}
 }
+
+func TestHLSMaxBandwidthSelectsLowerVariant(t *testing.T) {
+	master := "#EXTM3U\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=5000000\nhi.m3u8\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=300000\nlo.m3u8\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=900000\nmid.m3u8\n"
+	u, ok := resolveHLSVariant(master, "https://x.test/master.m3u8", 500000)
+	if !ok || u != "https://x.test/lo.m3u8" {
+		t.Fatalf("variant=%q ok=%v", u, ok)
+	}
+	u, _ = resolveHLSVariant(master, "https://x.test/master.m3u8", 0)
+	if u != "https://x.test/hi.m3u8" {
+		t.Fatalf("default should pick highest, got %q", u)
+	}
+	u, _ = resolveHLSVariant(master, "https://x.test/master.m3u8", 1000)
+	if u != "https://x.test/lo.m3u8" {
+		t.Fatalf("all over cap should pick lowest, got %q", u)
+	}
+}
+
+func TestDASHMaxBandwidthPicksLowerRepresentation(t *testing.T) {
+	mpd := `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT2S" type="static">
+  <Period><AdaptationSet mimeType="video/mp4" contentType="video">
+    <Representation id="hi" bandwidth="5000000"><SegmentTemplate timescale="1" duration="2" startNumber="1" media="hi-$Number$.m4s"/></Representation>
+    <Representation id="lo" bandwidth="250000"><SegmentTemplate timescale="1" duration="2" startNumber="1" media="lo-$Number$.m4s"/></Representation>
+    <Representation id="mid" bandwidth="800000"><SegmentTemplate timescale="1" duration="2" startNumber="1" media="mid-$Number$.m4s"/></Representation>
+  </AdaptationSet></Period>
+</MPD>`
+	v, a, err := parseMPD(mpd, "https://x.test/dash.mpd", 300000)
+	if err != nil || v == nil || a != nil {
+		t.Fatalf("err=%v v=%v a=%v", err, v, a)
+	}
+	if len(v.segments) != 1 || v.segments[0] != "https://x.test/lo-1.m4s" {
+		t.Fatalf("segments=%v", v.segments)
+	}
+	v2, _, err := parseMPD(mpd, "https://x.test/dash.mpd", 0)
+	if err != nil || v2.segments[0] != "https://x.test/hi-1.m4s" {
+		t.Fatalf("default highest: %v err=%v", v2.segments, err)
+	}
+}
