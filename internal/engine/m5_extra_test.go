@@ -3,6 +3,7 @@ package engine
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -152,5 +153,50 @@ func TestDASHMaxBandwidthPicksLowerRepresentation(t *testing.T) {
 	v2, _, err := parseMPD(mpd, "https://x.test/dash.mpd", 0)
 	if err != nil || v2.segments[0] != "https://x.test/hi-1.m4s" {
 		t.Fatalf("default highest: %v err=%v", v2.segments, err)
+	}
+}
+
+func TestHTTPAutoProtocolSelection(t *testing.T) {
+	payload := makePayload(2 << 20)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 1 {
+			time.Sleep(400 * time.Millisecond)
+		}
+		http.ServeContent(w, r, "f.bin", time.Time{}, bytes.NewReader(payload))
+	})
+	srv := httptest.NewUnstartedServer(handler)
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	// 自签证书：测试里放宽两个 transport 的校验
+	tr2 := httpClient.Transport.(*http.Transport)
+	old2 := tr2.TLSClientConfig
+	tr2.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}}
+	old1 := http1Transport.TLSClientConfig
+	http1Transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}}
+	defer func() {
+		tr2.TLSClientConfig = old2
+		http1Transport.TLSClientConfig = old1
+	}()
+
+	dir := t.TempDir()
+	eng := New(t.TempDir(), nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	task, _ := eng.Add(srv.URL+"/f.bin", Options{Dir: dir, Connections: 4, MinSegmentSize: 256 << 10})
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+	if done.Options.HTTPMode != "h2" {
+		t.Fatalf("expected auto-select h2, got %q", done.Options.HTTPMode)
+	}
+	got, _ := os.ReadFile(filepath.Join(dir, done.Name))
+	if !bytes.Equal(got, payload) {
+		t.Fatal("payload mismatch")
 	}
 }

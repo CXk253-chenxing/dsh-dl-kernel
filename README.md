@@ -2,6 +2,15 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M6.6：千兆网络优化
+
+- **HTTP 协议自动选择**（默认）：下载前用最后 64–256KB 小样本分别走 HTTP/1.1 与 HTTP/2 测速，H2 快 1.1x 以上才选 H2。
+  实测：Aliyun 对 H1 限到 ~75KB/s（H2 12–18MB/s，aria2 在 Aliyun 直接报错）；npmmirror 反过来 H2 只有 2MB/s（H1 15–23MB/s）。
+  可用 `Options.HTTPMode` / `--http2` / `--http1` 强制。
+- **慢启动改为立即并发**：起步直接开满 target 连接（原来是 1 个起步翻倍），小文件（27.8MB）快 15–25%
+- **默认 16 连接、hostLimit 32**（原 8 / 16），`--conn 32` 可直接用
+- 千兆实测（92MB node 源码包）：Go **10.6–23.5 MB/s**（4 个国内源），aria2 对照 9.6–10.9 MB/s（Aliyun 上 aria2 直接失败）
+
 ## M6.4：全量实测修复（非 VPN 家庭网络）
 
 - **HLS/DASH/HTTP 分片读取加空闲超时**（`DefaultIdleTimeout=45s`）：某分片连接卡死时不再永久阻塞（实测 HLS Mux 源 63/64 分片卡住 >280s）；

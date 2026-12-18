@@ -22,7 +22,7 @@ import (
 type Config struct {
 	MaxConcurrent  int      // 同时下载的任务数；<=0 表示不限制
 	GlobalRate     int64    // 全局限速（字节/秒），0 不限
-	HostLimit      int      // 每个 host 的最大连接数，<=0 用默认 16
+	HostLimit      int      // 每个 host 的最大连接数，<=0 用默认 32
 	MirrorPrefixes []string // AutoMirror 的镜像前缀（如 https://gh-proxy.com/）
 	OverseasHosts  []string // AutoProxy 模式下走代理的域名后缀（空 = DefaultOverseasHosts）
 	ED2KServers    []string // 默认 ED2K 服务器列表
@@ -78,7 +78,7 @@ func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit, mirrorPrefixes: cfg.MirrorPrefixes,
 		overseasHosts: cfg.OverseasHosts, ed2kServers: cfg.ED2KServers}
 	if e.hostLimit <= 0 {
-		e.hostLimit = 16
+		e.hostLimit = 32
 	}
 	e.hostSems = map[string]chan struct{}{}
 	e.reserved = map[string]string{}

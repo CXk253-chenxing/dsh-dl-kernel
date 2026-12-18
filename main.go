@@ -42,7 +42,7 @@ func usage() {
   --priority <n>       队列优先级（数字大优先）
   --max-concurrent <n> 同时下载任务数（默认 0 不限）
   --global-rate <n>    全局限速（字节/秒，默认 0）
-  --host-limit <n>     每主机连接上限（默认 16）
+  --host-limit <n>     每主机连接上限（默认 32）
   --resume             启动时自动恢复暂停的任务（serve）
   --verify-resume      续传时按段 SHA-256 校验已下载数据
   --checksum <值>      校验：裸 hex / algo:hex / SRI（md5/sha1/sha256/sha512）
@@ -83,7 +83,7 @@ func cmdFetch(args []string) int {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
 	dir := fs.String("dir", ".", "download dir")
 	name := fs.String("name", "", "file name")
-	conns := fs.Int("conn", 8, "connections")
+	conns := fs.Int("conn", 16, "connections")
 	minSeg := fs.Int64("min-seg", 1<<20, "min segment size")
 	rate := fs.Int64("rate", 0, "speed limit bytes/s")
 	sha := fs.String("sha256", "", "expected sha256")
@@ -97,7 +97,7 @@ func cmdFetch(args []string) int {
 	priority := fs.Int("priority", 0, "queue priority")
 	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent tasks")
 	globalRate := fs.Int64("global-rate", 0, "global rate limit")
-	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
+	hostLimit := fs.Int("host-limit", 32, "per-host connection limit")
 	verifyResume := fs.Bool("verify-resume", false, "verify per-segment hashes on resume")
 	mirrorsFlag := mirrorFlag{}
 	fs.Var(&mirrorsFlag, "mirror", "mirror url (repeatable)")
@@ -108,7 +108,8 @@ func cmdFetch(args []string) int {
 	btSeed := fs.Bool("seed", false, "seed after torrent completes")
 	btSeedRatio := fs.Float64("seed-ratio", 0, "stop seeding at this ratio (default 1.0)")
 	btSeedTime := fs.Int64("seed-time", 0, "max seeding time in ms (0 = no time limit)")
-	http2 := fs.Bool("http2", false, "allow HTTP/2 (default is HTTP/1.1, faster for parallel ranges)")
+	http2 := fs.Bool("http2", false, "force HTTP/2")
+	http1 := fs.Bool("http1", false, "force HTTP/1.1 (default: auto pick by small-sample speed test)")
 	maxBW := fs.Int64("max-bandwidth", 0, "HLS variant / DASH representation bandwidth cap in bps (0 = highest)")
 	autoMirror := fs.Bool("mirror-auto", false, "auto-generate mirror candidates from --mirror-prefix")
 	prefixFlag := mirrorFlag{}
@@ -162,7 +163,7 @@ func cmdFetch(args []string) int {
 		Checksum: *checksum, TimeoutMs: *timeoutMs, CleanupOnFailure: *cleanup, AutoMirror: *autoMirror,
 		AutoProxy: *autoProxy,
 		BTFiles:   parseIndexList(*btFilesFlag), BTSeed: *btSeed, BTSeedRatio: *btSeedRatio, BTSeedTimeMs: *btSeedTime,
-		HTTP2: *http2, MaxBandwidth: *maxBW,
+		HTTP2: *http2, HTTPMode: httpModeFlag(*http1, *http2), MaxBandwidth: *maxBW,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
@@ -254,7 +255,7 @@ func cmdServe(args []string) int {
 	stateDir := fs.String("state", defaultStateDir(), "state dir")
 	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent tasks")
 	globalRate := fs.Int64("global-rate", 0, "global rate limit")
-	hostLimit := fs.Int("host-limit", 16, "per-host connection limit")
+	hostLimit := fs.Int("host-limit", 32, "per-host connection limit")
 	resume := fs.Bool("resume", false, "resume paused tasks on start")
 	servePrefixes := mirrorFlag{}
 	fs.Var(&servePrefixes, "mirror-prefix", "mirror prefix for autoMirror (repeatable)")
@@ -430,6 +431,16 @@ func cmdDetect(args []string) int {
 	enc.SetIndent("", "  ")
 	_ = enc.Encode(out)
 	return 0
+}
+
+func httpModeFlag(http1, http2 bool) string {
+	if http2 {
+		return "h2"
+	}
+	if http1 {
+		return "h1"
+	}
+	return ""
 }
 
 func parseIndexList(s string) []int {

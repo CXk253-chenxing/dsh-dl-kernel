@@ -46,6 +46,7 @@ type Options struct {
 	ED2KServerMetURL string            `json:"ed2kServerMetURL,omitempty"` // 默认 upd.emule-security.org/server.met
 	ED2KNodesDatURL  string            `json:"ed2kNodesDatURL,omitempty"`  // 默认 upd.emule-security.org/nodes.dat
 	MaxBandwidth     int64             `json:"maxBandwidth,omitempty"`     // HLS 选码率/DASH 选表示时的带宽上限（bps，0=最高）
+	HTTPMode         string            `json:"httpMode,omitempty"`         // HTTP 协议：空/auto=按测速自动选，h2=强制 HTTP/2，h1=强制 HTTP/1.1
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。

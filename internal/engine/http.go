@@ -71,13 +71,21 @@ func hostMatchesAny(host string, suffixes []string) bool {
 // clientFor 为任务构造 HTTP 客户端（支持代理）；无代理时复用全局客户端。
 // AutoProxy=true 时：境外域名走代理、境内/其它直连（按 Config.OverseasHosts，未配置用默认列表）。
 func (e *Engine) clientFor(opts Options) *http.Client {
-	// 默认 HTTP/1.1：实测并发 Range 下载不走 H2 更快（H2 单连接多路复用受限）
+	// HTTPMode: "h2" 强制 HTTP/2，其它（h1 / 空 / auto）走 HTTP/1.1。
+	// 空/auto 时 download() 会先做一次 H1/H2 小样本测速再决定（见 pickHTTP2）。
+	useH2 := opts.HTTP2
+	switch opts.HTTPMode {
+	case "h2":
+		useH2 = true
+	case "h1", "auto":
+		useH2 = false
+	}
 	src := http1Transport
-	if opts.HTTP2 {
+	if useH2 {
 		src = httpClient.Transport.(*http.Transport)
 	}
 	if opts.Proxy == "" {
-		if !opts.HTTP2 {
+		if !useH2 {
 			return &http.Client{Transport: src}
 		}
 		return httpClient
@@ -456,6 +464,21 @@ func (e *Engine) download(ctx context.Context, ts *taskState) error {
 	ts.task.Status = StatusDownloading
 	ts.mu.Unlock()
 
+	// HTTP(S)：未显式指定协议时，用对端小样本测速在 HTTP/1.1 与 HTTP/2 之间自动选。
+	// 不同 CDN 的限速策略差异极大（例如 Aliyun 对 H1 限到 ~100KB/s、npmmirror 对 H2 限速）。
+	if (proto == ProtocolHTTP || proto == ProtocolHTTPS) && opts.HTTPMode == "" && !opts.HTTP2 && ts.task.Total >= 1<<20 {
+		chosen := "h1"
+		if e.pickHTTP2(ctx, ts, opts, ts.task.Total) {
+			chosen = "h2"
+		}
+		opts.HTTPMode = chosen
+		client = e.clientFor(opts)
+		ts.mu.Lock()
+		ts.client = client
+		ts.task.Options.HTTPMode = chosen
+		ts.mu.Unlock()
+	}
+
 	if err := os.MkdirAll(t.Options.Dir, 0o755); err != nil {
 		return err
 	}
@@ -501,6 +524,68 @@ func fileSHA256(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// pickHTTP2 用同一 URL 的最后一段小样本分别走 HTTP/1.1 与 HTTP/2 测速，决定下载用哪个协议。
+// 只有 H2 明显更快（>1.1x）才选 H2；两只都失败时回退 H1。
+func (e *Engine) pickHTTP2(ctx context.Context, ts *taskState, opts Options, total int64) bool {
+	sample := int64(256 << 10)
+	if total/8 < sample {
+		sample = total / 8
+	}
+	if sample < 64<<10 {
+		sample = 64 << 10
+	}
+	if sample > total {
+		sample = total
+	}
+	start := total - sample
+	try := func(mode string) (float64, bool) {
+		o := opts
+		o.HTTPMode = mode
+		c := e.clientFor(o)
+		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, rerr := http.NewRequestWithContext(rctx, http.MethodGet, ts.task.URL, nil)
+		if rerr != nil {
+			return 0, false
+		}
+		applyHeaders(req, o)
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, total-1))
+		t0 := time.Now()
+		resp, derr := c.Do(req)
+		if derr != nil {
+			return 0, false
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusPartialContent && resp.StatusCode != http.StatusOK {
+			return 0, false
+		}
+		n, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, sample))
+		el := time.Since(t0).Seconds()
+		if int64(n) < sample*3/4 || el <= 0 {
+			return 0, false
+		}
+		return float64(n) / el, true
+	}
+	var wg sync.WaitGroup
+	var s1, s2 float64
+	var ok1, ok2 bool
+	wg.Add(2)
+	go func() { defer wg.Done(); s1, ok1 = try("h1") }()
+	go func() { defer wg.Done(); s2, ok2 = try("h2") }()
+	wg.Wait()
+	if os.Getenv("DSH_DL_DEBUG") != "" {
+		fmt.Fprintf(os.Stderr, "[pickHTTP2] h1 ok=%v %.1f B/s | h2 ok=%v %.1f B/s\n", ok1, s1, ok2, s2)
+	}
+	switch {
+	case ok1 && ok2:
+		return s2 > s1*1.1
+	case ok2:
+		return true
+	default:
+		return false
+	}
 }
 
 // ---- segmented ----
@@ -582,17 +667,19 @@ func (e *Engine) downloadSegmented(ctx context.Context, ts *taskState, fh *os.Fi
 		}
 	}
 
-	// 慢启动：1 个起步，每 750ms 翻倍，上限 target；429 后暂停扩张 10s。
+	// 慢启动：min(target,4) 个起步；收到首包立即翻倍，另有 300ms 兜底翻倍；上限 target；429 后暂停扩张 10s。
 	var launched int32
 	spawn := func() {
 		atomic.AddInt32(&launched, 1)
 		wg.Add(1)
 		go worker()
 	}
-	spawn()
+	for i := 0; i < target; i++ {
+		spawn()
+	}
 	stopExpand := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(2 * time.Second)
+		ticker := time.NewTicker(300 * time.Millisecond)
 		defer ticker.Stop()
 		for {
 			select {
