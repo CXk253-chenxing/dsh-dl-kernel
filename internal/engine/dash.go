@@ -37,6 +37,7 @@ type mpdAdaptationSet struct {
 	BaseURL         string          `xml:"BaseURL"`
 	SegmentTemplate *mpdSegTemplate `xml:"SegmentTemplate"`
 	SegmentList     *mpdSegList     `xml:"SegmentList"`
+	SegmentBase     *mpdSegmentBase `xml:"SegmentBase"`
 	Representations []mpdRep        `xml:"Representation"`
 }
 
@@ -46,6 +47,17 @@ type mpdRep struct {
 	BaseURL         string          `xml:"BaseURL"`
 	SegmentTemplate *mpdSegTemplate `xml:"SegmentTemplate"`
 	SegmentList     *mpdSegList     `xml:"SegmentList"`
+	SegmentBase     *mpdSegmentBase `xml:"SegmentBase"`
+}
+
+type mpdSegmentBase struct {
+	IndexRange string  `xml:"indexRange,attr"`
+	Timescale  int64   `xml:"timescale,attr"`
+	Init       *mpdSBI `xml:"Initialization"`
+}
+
+type mpdSBI struct {
+	Range string `xml:"range,attr"`
 }
 
 type mpdSegTemplate struct {
@@ -254,12 +266,13 @@ func parseMPD(text, baseURL string) (*dashPlan, *dashPlan, error) {
 	durationSecs, hasDur := isoDurationSeconds(doc.Duration)
 
 	type cand struct {
-		rep  mpdRep
-		base string
-		tmpl *mpdSegTemplate
-		list *mpdSegList
-		kind string
-		bw   int64
+		rep    mpdRep
+		base   string
+		tmpl   *mpdSegTemplate
+		list   *mpdSegList
+		kind   string
+		bw     int64
+		single bool // SegmentBase：整个 BaseURL 就是一个文件
 	}
 	var all []cand
 	for _, p := range doc.Periods {
@@ -300,10 +313,18 @@ func parseMPD(text, baseURL string) (*dashPlan, *dashPlan, error) {
 				if list == nil {
 					list = as.SegmentList
 				}
+				single := false
 				if tmpl == nil && list == nil {
-					continue
+					sb := rep.SegmentBase
+					if sb == nil {
+						sb = as.SegmentBase
+					}
+					if sb == nil || rep.BaseURL == "" {
+						continue
+					}
+					single = true
 				}
-				all = append(all, cand{rep: rep, base: rbase, tmpl: tmpl, list: list, kind: kind, bw: rep.Bandwidth})
+				all = append(all, cand{rep: rep, base: rbase, tmpl: tmpl, list: list, kind: kind, bw: rep.Bandwidth, single: single})
 			}
 		}
 	}
@@ -334,6 +355,8 @@ func parseMPD(text, baseURL string) (*dashPlan, *dashPlan, error) {
 		resolve := func(ref string) (string, error) { return resolveURL(c.base, ref) }
 		plan := &dashPlan{}
 		switch {
+		case c.single:
+			plan.segments = append(plan.segments, c.base)
 		case c.list != nil:
 			if c.list.Init != nil && c.list.Init.SourceURL != "" {
 				u, err := resolve(c.list.Init.SourceURL)

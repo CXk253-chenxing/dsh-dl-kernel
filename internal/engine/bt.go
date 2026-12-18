@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/anacrolix/torrent"
@@ -76,17 +77,20 @@ func (e *Engine) downloadTorrent(ctx context.Context, ts *taskState, opts Option
 	if err != nil {
 		return err
 	}
+	// 关闭可能阻塞（DHT/tracker 收尾），放到后台，避免取消/结束时卡住
+	var closeOnce sync.Once
+	closeClient := func() { closeOnce.Do(func() { go client.Close() }) }
 	closed := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
-			client.Close()
+			closeClient()
 		case <-closed:
 		}
 	}()
 	defer func() {
 		close(closed)
-		client.Close()
+		closeClient()
 	}()
 
 	proto := DetectProtocol(rawURL)
