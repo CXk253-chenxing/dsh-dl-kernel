@@ -182,3 +182,9 @@ internal/engine/
 ## 路线
 
 M0 ✅ → M1（慢启动/窃取、队列、代理、每主机连接上限）→ M2（镜像/Metalink/FTP/SFTP）→ M3（HLS/DASH）→ M4（BT）→ M5（插件接入 + 扩展 API: resolver/parser）
+
+
+## 许可
+
+**MIT**（见 `LICENSE`）。第三方库保持各自许可：goed2k（MIT）、jlaffaye/ftp（BSD）、pkg/sftp（BSD）、
+anacrolix/torrent（MPL-2.0，库依赖）、golang.org/x/*（BSD）。
