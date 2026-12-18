@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -70,18 +71,22 @@ func hostMatchesAny(host string, suffixes []string) bool {
 // clientFor 为任务构造 HTTP 客户端（支持代理）；无代理时复用全局客户端。
 // AutoProxy=true 时：境外域名走代理、境内/其它直连（按 Config.OverseasHosts，未配置用默认列表）。
 func (e *Engine) clientFor(opts Options) *http.Client {
+	// 默认 HTTP/1.1：实测并发 Range 下载不走 H2 更快（H2 单连接多路复用受限）
+	src := http1Transport
+	if opts.HTTP2 {
+		src = httpClient.Transport.(*http.Transport)
+	}
 	if opts.Proxy == "" {
+		if !opts.HTTP2 {
+			return &http.Client{Transport: src}
+		}
 		return httpClient
 	}
 	u, err := url.Parse(opts.Proxy)
 	if err != nil {
-		return httpClient
+		return &http.Client{Transport: src}
 	}
-	tr, ok := httpClient.Transport.(*http.Transport)
-	if !ok {
-		return httpClient
-	}
-	clone := tr.Clone()
+	clone := src.Clone()
 	if opts.AutoProxy {
 		hosts := e.overseasHosts
 		if len(hosts) == 0 {
@@ -123,6 +128,20 @@ func applyHeaders(req *http.Request, opts Options) {
 		req.Header.Set(k, v)
 	}
 }
+
+// http1Transport 与默认 transport 相同，但禁用 HTTP/2（用于对照/兼容某些 CDN）。
+var http1Transport = func() *http.Transport {
+	tr := httpClient.Transport.(*http.Transport).Clone()
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = map[string]func(string, *tls.Conn) http.RoundTripper{}
+	if tr.TLSClientConfig == nil {
+		tr.TLSClientConfig = &tls.Config{}
+	} else {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
+	return tr
+}()
 
 type probeInfo struct {
 	Total         int64

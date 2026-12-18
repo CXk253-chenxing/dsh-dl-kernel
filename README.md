@@ -2,6 +2,13 @@
 
 > 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
 
+## M6.2：默认传输改为 HTTP/1.1（实测）
+
+- 家庭网络实测（npmmirror 27.8MB，16 连接）：**HTTP/2 9.1 MB/s，HTTP/1.1 12.8 MB/s**，Node 旧引擎 ~13.4 MB/s，aria2 波动大（2.4–13.4）。
+  HTTP/2 单连接多路复用对「并发 Range 分片」反而受限 → **默认 HTTP/1.1**，`--http2` 可选（新开关，旧 `--http1` 已去掉）
+- 另一发现：`http1Transport` 需要把 TLS ALPN 设为 `http/1.1`，否则服务器仍协商 h2 导致报错（已修）
+- 8.4MB 文件三方均在 6–7 MB/s（受网络限制，差别在噪声内）
+
 ## M6：补全项
 
 - **ED2K**（`goed2k`，MIT；`Options.ED2KServers` / 默认服务器；KAD 走 `EnableDHT`）：`ed2k://|file|…|/` 下载；

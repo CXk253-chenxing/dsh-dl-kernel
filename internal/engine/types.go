@@ -42,6 +42,7 @@ type Options struct {
 	BTSeedRatio      float64           `json:"btSeedRatio,omitempty"`  // 分享率达到即停（0=默认 1.0）
 	ED2KServers      []string          `json:"ed2kServers,omitempty"`  // ED2K server 列表（空 = 默认）
 	ED2KDHTNodes     []string          `json:"ed2kDhtNodes,omitempty"` // ED2K DHT bootstrap 节点
+	HTTP2            bool              `json:"http2,omitempty"`        // 允许 HTTP/2（默认 HTTP/1.1：并发 Range 更快）
 }
 
 // Segment 是一段连续的下载区间。Done 表示从 Begin 起已写入的字节数。

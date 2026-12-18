@@ -108,6 +108,7 @@ func cmdFetch(args []string) int {
 	btSeed := fs.Bool("seed", false, "seed after torrent completes")
 	btSeedRatio := fs.Float64("seed-ratio", 0, "stop seeding at this ratio (default 1.0)")
 	btSeedTime := fs.Int64("seed-time", 0, "max seeding time in ms (0 = no time limit)")
+	http2 := fs.Bool("http2", false, "allow HTTP/2 (default is HTTP/1.1, faster for parallel ranges)")
 	autoMirror := fs.Bool("mirror-auto", false, "auto-generate mirror candidates from --mirror-prefix")
 	prefixFlag := mirrorFlag{}
 	fs.Var(&prefixFlag, "mirror-prefix", "mirror prefix for --mirror-auto (repeatable)")
@@ -157,6 +158,7 @@ func cmdFetch(args []string) int {
 		Checksum: *checksum, TimeoutMs: *timeoutMs, CleanupOnFailure: *cleanup, AutoMirror: *autoMirror,
 		AutoProxy: *autoProxy,
 		BTFiles:   parseIndexList(*btFilesFlag), BTSeed: *btSeed, BTSeedRatio: *btSeedRatio, BTSeedTimeMs: *btSeedTime,
+		HTTP2: *http2,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "创建任务失败:", err)
