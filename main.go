@@ -62,7 +62,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Println("dsh-dl 0.5.0")
+		fmt.Println("dsh-dl 0.5.4")
 	case "fetch":
 		os.Exit(cmdFetch(os.Args[2:]))
 	case "serve":

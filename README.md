@@ -1,6 +1,6 @@
 # dsh-dl —— DSH 下载内核（Go）
 
-> 给 DSH 下载插件用的独立下载内核（sidecar，NDJSON over stdio）；Go 单二进制。
+> 给 DSH 下载插件用的独立下载内核（sidecar，NDJSON over stdio）；Go 单二进制。当前版本 **v0.5.4**（与插件 0.5.4+ 对应）。
 > 配套插件：[CXk253-chenxing/dsh-chunk-download](https://github.com/CXk253-chenxing/dsh-chunk-download)（宿主 + UI，Rust 工具 `dsh-dl-rs`）。
 
 ## 功能
