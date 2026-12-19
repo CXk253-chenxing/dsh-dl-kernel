@@ -26,6 +26,20 @@ go build -o dsh-dl .                # Go 1.27+，module dsh-dl
 ./dsh-dl fetch <url> --dir ~/Downloads --conn 16
 ```
 
+## 预编译二进制（GitHub Releases）
+
+Release 页面提供各平台静态二进制（`CGO_ENABLED=0`，`-trimpath -s -w`）：
+
+| 平台 | 资产 |
+| --- | --- |
+| Linux arm64 / amd64 | `dsh-dl-linux-arm64` / `dsh-dl-linux-amd64` |
+| macOS arm64 / amd64 | `dsh-dl-darwin-arm64` / `dsh-dl-darwin-amd64` |
+| Windows amd64 | `dsh-dl-windows-amd64.exe` |
+
+下载地址形如 `https://github.com/CXk253-chenxing/dsh-dl-kernel/releases/latest/download/dsh-dl-linux-amd64`。
+配套插件 `dsh-chunk-download` 在找不到内核二进制时会**自动从这里下载并缓存**（`~/.dsh/chunk-download/bin/<platform>/dsh-dl`），
+也可手动下载后放到 PATH 或配置 `kernel` / `DSH_DL_KERNEL`。
+
 > 下面按 M0–M6.6 记录开发过程、设计取舍与实测数据。
 
 ## M6.6：千兆网络优化
