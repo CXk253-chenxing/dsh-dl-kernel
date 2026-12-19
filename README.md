@@ -1,6 +1,32 @@
 # dsh-dl —— DSH 下载内核（Go）
 
-> 给 DSH 下载插件用的独立内核进程（sidecar）。当前进度：**M0**。
+> 给 DSH 下载插件用的独立下载内核（sidecar，NDJSON over stdio）；Go 单二进制。
+> 配套插件：[CXk253-chenxing/dsh-chunk-download](https://github.com/CXk253-chenxing/dsh-chunk-download)（宿主 + UI，Rust 工具 `dsh-dl-rs`）。
+
+## 功能
+
+- **协议**：HTTP/HTTPS（HTTP/1.1 ↔ HTTP/2 自动测速择优）、FTP/FTPS、SFTP、Metalink(.meta4)、
+  HLS（VOD + 直播、AES-128）、DASH（SegmentTemplate/List/Base、`$Time$`、A/V 双轨 + ffmpeg 合并）、
+  BitTorrent（.torrent/magnet、选择文件、做种）、ED2K（server.met + KAD）
+- **Range 分片并发**：默认 16 连接 / hostLimit 32，起步直接开满；工作窃取
+- **断点续传**：分片状态 + 可选按段 SHA-256 校验（`verifyResume`）
+- **多源镜像**：探测延迟排序 + 故障切换 + AutoMirror 前缀；Metalink
+- **限速**：任务级 + 全局（HTTP 系 / HLS / DASH / BT），令牌桶
+- **超时 / 重试 / 失败清理**：`timeoutMs`、`retries`、`cleanupOnFailure`
+- **校验**：md5 / sha1 / sha256 / sha512（裸 hex / `algo:hex` / SRI base64）
+- **代理**：手动 `proxy`；`autoProxy` 境外走代理、境内直连；自定义 headers / UA / Cookie
+- **队列 + 优先级 + 批量 add**；`--resume` 启动恢复
+- **CLI**：`fetch | serve | detect | protocols | version`
+
+## 构建 / 运行
+
+```bash
+go build -o dsh-dl .                # Go 1.27+，module dsh-dl
+./dsh-dl version && ./dsh-dl protocols
+./dsh-dl fetch <url> --dir ~/Downloads --conn 16
+```
+
+> 下面按 M0–M6.6 记录开发过程、设计取舍与实测数据。
 
 ## M6.6：千兆网络优化
 

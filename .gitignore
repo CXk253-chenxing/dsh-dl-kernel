@@ -1,0 +1,9 @@
+# 构建产物
+/dsh-dl
+*.exe
+*.test
+*.out
+
+# 下载/运行产物
+*.part
+*.bin
