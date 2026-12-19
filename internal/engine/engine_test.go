@@ -593,4 +593,26 @@ func TestPauseCancelTerminalValidation(t *testing.T) {
 	if err := eng.Retry(task2.ID); err != nil {
 		t.Fatalf("retry canceled: %v", err)
 	}
+	// Retry 会重新启动下载 goroutine；结束前取消并等它退出，
+	// 否则 goroutine 还会往 TempDir 写数据，与 testing 的清理竞争（偶发 cleanup 失败）。
+	if err := eng.Cancel(task2.ID); err != nil {
+		t.Fatalf("cancel retried: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		view = eng.ListViews()
+		st = ""
+		for _, v := range view {
+			if v.ID == task2.ID {
+				st = v.Status
+			}
+		}
+		if st == StatusCanceled {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if st != StatusCanceled {
+		t.Fatalf("expected canceled after cancel retried, got %s", st)
+	}
 }

@@ -33,8 +33,10 @@ Release 页面提供各平台静态二进制（`CGO_ENABLED=0`，`-trimpath -s -
 | 平台 | 资产 |
 | --- | --- |
 | Linux arm64 / amd64 | `dsh-dl-linux-arm64` / `dsh-dl-linux-amd64` |
+| Linux 386（仅 CLI 手动使用） | `dsh-dl-linux-386` |
 | macOS arm64 / amd64 | `dsh-dl-darwin-arm64` / `dsh-dl-darwin-amd64` |
 | Windows amd64 | `dsh-dl-windows-amd64.exe` |
+| Windows 386（仅 CLI 手动使用） | `dsh-dl-windows-386.exe` |
 
 下载地址形如 `https://github.com/CXk253-chenxing/dsh-dl-kernel/releases/latest/download/dsh-dl-linux-amd64`。
 配套插件 `dsh-chunk-download` 在找不到内核二进制时会**自动从这里下载并缓存**（`~/.dsh/chunk-download/bin/<platform>/dsh-dl`），
