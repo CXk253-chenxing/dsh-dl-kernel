@@ -226,6 +226,13 @@ internal/engine/
 M0 ✅ → M1（慢启动/窃取、队列、代理、每主机连接上限）→ M2（镜像/Metalink/FTP/SFTP）→ M3（HLS/DASH）→ M4（BT）→ M5（插件接入 + 扩展 API: resolver/parser）
 
 
+## 发版
+
+发新版本时按通用发版指南做（push main + 创建 Release + 写说明 + 传 7 平台附件）：
+[dsh-chunk-download/docs/RELEASING.md](https://github.com/CXk253-chenxing/dsh-chunk-download/blob/main/docs/RELEASING.md)。
+要点：改 `main.go` 里的版本号 → `CGO_ENABLED=0 GOOS/GOARCH go build -trimpath -ldflags "-s -w"` 构建 7 平台 → `sha256sum` 写进 Release 说明 →
+`POST /repos/CXk253-chenxing/dsh-dl-kernel/releases`（tag `vX.Y.Z`）→ 上传 `dsh-dl-<os>-<arch>[.exe]`；插件自动下载 `releases/latest/download/...` 立即生效。
+
 ## 许可
 
 **MIT**（见 `LICENSE`）。第三方库保持各自许可：goed2k（MIT）、jlaffaye/ftp（BSD）、pkg/sftp（BSD）、
