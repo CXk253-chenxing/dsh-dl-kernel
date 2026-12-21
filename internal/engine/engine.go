@@ -194,6 +194,10 @@ func (e *Engine) Add(url string, opts Options) (*Task, error) {
 		return nil, fmt.Errorf("empty url")
 	}
 	opts = normalizeOptions(opts)
+	// 文件名只能是纯文件名：拒绝路径分隔符与 ..（防止写到 dir 之外）。
+	if opts.Name != "" && sanitizeName(opts.Name) != opts.Name {
+		return nil, fmt.Errorf("invalid file name %q: must be a plain file name (no path separators or ..)", opts.Name)
+	}
 	ts := &taskState{
 		task: Task{
 			ID: newID(), URL: url, Dir: opts.Dir, Name: opts.Name,
@@ -543,7 +547,7 @@ func (e *Engine) Retry(id string) error {
 
 // reserveName 为任务保留一个不与已有文件/其它任务冲突的目标文件名。
 func (e *Engine) reserveName(ts *taskState) string {
-	base := ts.task.Name
+	base := sanitizeName(ts.task.Name)
 	if base == "" {
 		base = "download.bin"
 	}

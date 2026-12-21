@@ -126,6 +126,10 @@ func (e *Engine) downloadTorrent(ctx context.Context, ts *taskState, opts Option
 	if name == "" {
 		name = t.Name()
 	}
+	name = sanitizeName(name)
+	if name == "" {
+		name = "download.bin"
+	}
 
 	// 选择性下载：只下指定下标的文件；没指定就下全部
 	var selected []*torrent.File

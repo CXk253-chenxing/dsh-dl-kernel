@@ -151,6 +151,15 @@ func (e *Engine) ProbeURL(ctx context.Context, rawURL string, opts Options, clie
 			name = path.Base(u.Path)
 		}
 		return &probeInfo{Total: 0, SupportsRange: false, FileName: name}, nil
+	case ProtocolMetalink:
+		u, uerr := url.Parse(rawURL)
+		name := ""
+		if uerr == nil {
+			name = path.Base(u.Path)
+		}
+		return &probeInfo{FileName: name}, nil
+	case ProtocolED2K:
+		return &probeInfo{FileName: ed2kLinkName(rawURL)}, nil
 	default:
 		return nil, &UnsupportedProtocolError{Protocol: proto}
 	}
@@ -161,4 +170,16 @@ func (e *Engine) ProbeURLWithOptions(ctx context.Context, rawURL string, opts Op
 	e.mu.Lock()
 	e.mu.Unlock()
 	return e.ProbeURL(ctx, rawURL, opts, e.clientFor(opts))
+}
+
+// ed2kLinkName 从 ed2k://|file|<name>|<size>|<hash>|/ 里取文件名。
+func ed2kLinkName(raw string) string {
+	body := strings.TrimPrefix(strings.TrimSpace(raw), "ed2k://")
+	parts := strings.Split(body, "|")
+	for i := 0; i+1 < len(parts); i++ {
+		if strings.EqualFold(parts[i], "file") {
+			return sanitizeName(parts[i+1])
+		}
+	}
+	return ""
 }

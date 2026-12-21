@@ -1,7 +1,14 @@
 # dsh-dl —— DSH 下载内核（Go）
 
-> 给 DSH 下载插件用的独立下载内核（sidecar，NDJSON over stdio）；Go 单二进制。当前版本 **v0.5.4**（与插件 0.5.4+ 对应）。
+> 给 DSH 下载插件用的独立下载内核（sidecar，NDJSON over stdio）；Go 单二进制。当前版本 **v0.5.5**（与插件 0.5.6+ 对应）。
 > 配套插件：[CXk253-chenxing/dsh-chunk-download](https://github.com/CXk253-chenxing/dsh-chunk-download)（宿主 + UI，Rust 工具 `dsh-dl-rs`）。
+
+## v0.5.5 变更
+
+- **安全**：`Options.Name` 只接受纯文件名（拒绝路径分隔符与 `..`，防止写出 `dir` 之外）；`reserveName` / Metalink 文件名 / BT 名称统一清洗。
+- **Metalink**：支持 RFC 5854 的 `<files><file/></files>` 包裹（同时兼容旧的非标准顶层 `<file>`）。
+- **detect 文案修复**：`ed2k://` / `.meta4` 不再报 `protocol ... is recognised but not implemented yet`（已实现，只是此前走错了探测分支）；ed2k 会解析链接里的文件名。
+- 测试：42 个（新增 4 个：路径遍历拒绝、Metalink files 包裹、ed2k/metalink detect、reserveName 清洗）。
 
 ## 功能
 

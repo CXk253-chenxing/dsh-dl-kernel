@@ -20,7 +20,12 @@ type metalinkFile struct {
 }
 
 type xmlMetalink struct {
-	Files []xmlFile `xml:"file"`
+	// RFC 5854 是 <metalink><files><file .../></files></metalink>；
+	// 也兼容早期/非标准写法把 <file> 直接放在 <metalink> 下。
+	Files     []xmlFile `xml:"file"`
+	FilesWrap struct {
+		Files []xmlFile `xml:"file"`
+	} `xml:"files"`
 }
 
 type xmlFile struct {
@@ -46,9 +51,12 @@ func ParseMetalink(data []byte) ([]metalinkFile, error) {
 	if err := xml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("invalid metalink: %w", err)
 	}
-	files := make([]metalinkFile, 0, len(doc.Files))
-	for _, f := range doc.Files {
-		mf := metalinkFile{Name: strings.TrimSpace(f.Name), Size: f.Size, Hashes: map[string]string{}}
+	rawFiles := make([]xmlFile, 0, len(doc.Files)+len(doc.FilesWrap.Files))
+	rawFiles = append(rawFiles, doc.FilesWrap.Files...)
+	rawFiles = append(rawFiles, doc.Files...)
+	files := make([]metalinkFile, 0, len(rawFiles))
+	for _, f := range rawFiles {
+		mf := metalinkFile{Name: sanitizeName(strings.TrimSpace(f.Name)), Size: f.Size, Hashes: map[string]string{}}
 		for _, h := range f.Hashes {
 			kind := strings.ToLower(strings.TrimSpace(h.Type))
 			val := strings.TrimSpace(h.Value)
@@ -113,11 +121,13 @@ func (e *Engine) AddMetalink(ctx context.Context, rawURL string, opts Options) (
 		o := opts
 		if o.Name == "" && len(files) == 1 {
 			// 只有一个文件时允许调用方指定名字
-		} else if f.Name != "" {
-			o.Name = f.Name
+		} else if n := sanitizeName(f.Name); n != "" {
+			o.Name = n
 		}
 		if o.Name == "" && f.Name != "" {
-			o.Name = f.Name
+			if n := sanitizeName(f.Name); n != "" {
+				o.Name = n
+			}
 		}
 		if o.SHA256 == "" {
 			o.SHA256 = f.Hashes["sha-256"]
