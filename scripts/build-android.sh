@@ -11,7 +11,13 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --abi) ABI="${2:?--abi 需要值}"; shift 2 ;;
     --out) OUT="${2:?--out 需要路径}"; shift 2 ;;
-    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -h|--help)
+      cat <<'EOF'
+用法: scripts/build-android.sh [--abi arm64-v8a|armeabi-v7a|x86_64|x86] [--out 文件]
+在宿主机交叉编译 Android 内核（Android 设备上不需要 Go 环境）。
+默认输出 dist/dsh-dl-android-arm64；自动设置 GOOS=android 与 -checklinkname=0。
+EOF
+      exit 0 ;;
     *) echo "未知参数: $1" >&2; exit 2 ;;
   esac
 done
