@@ -31,6 +31,10 @@
 go build -o dsh-dl .                # Go 1.27+，module dsh-dl
 ./dsh-dl version && ./dsh-dl protocols
 ./dsh-dl fetch <url> --dir ~/Downloads --conn 16
+
+# Android arm64-v8a（GOOS=android；供非 DSH 生态使用，DSH 插件不需要）
+# 注意：Go >= 1.23 需要 -checklinkname=0（anacrolix/torrent 依赖的 anet 使用了 //go:linkname）
+GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -checklinkname=0" -o dsh-dl-android-arm64 .
 ```
 
 ## 预编译二进制（GitHub Releases）
@@ -44,6 +48,10 @@ Release 页面提供各平台静态二进制（`CGO_ENABLED=0`，`-trimpath -s -
 | macOS arm64 / amd64 | `dsh-dl-darwin-arm64` / `dsh-dl-darwin-amd64` |
 | Windows amd64 | `dsh-dl-windows-amd64.exe` |
 | Windows 386 / x86（32 位；插件 0.5.4+ 自动选择） | `dsh-dl-windows-386.exe` |
+| Android arm64-v8a（`GOOS=android GOARCH=arm64`；供非 DSH 生态使用） | `dsh-dl-android-arm64` |
+
+> Android 版使用 Android linker（`/system/bin/linker64`），在 Android 8+ arm64 设备上可直接运行；
+> 构建时需要 `-checklinkname=0`（见上方构建命令）。DSH 插件本身不使用这个平台，仅用于扩展其他生态。
 
 下载地址形如 `https://github.com/CXk253-chenxing/dsh-dl-kernel/releases/latest/download/dsh-dl-linux-amd64`。
 配套插件 `dsh-chunk-download` 在找不到内核二进制时会**自动从这里下载并缓存**（`~/.dsh/chunk-download/bin/<platform>/dsh-dl`），
