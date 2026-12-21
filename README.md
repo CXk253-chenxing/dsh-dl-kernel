@@ -31,11 +31,21 @@
 go build -o dsh-dl .                # Go 1.27+，module dsh-dl
 ./dsh-dl version && ./dsh-dl protocols
 ./dsh-dl fetch <url> --dir ~/Downloads --conn 16
-
-# Android arm64-v8a（GOOS=android；供非 DSH 生态使用，DSH 插件不需要）
-# 注意：Go >= 1.23 需要 -checklinkname=0（anacrolix/torrent 依赖的 anet 使用了 //go:linkname）
-GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -checklinkname=0" -o dsh-dl-android-arm64 .
 ```
+
+### Android arm64-v8a（供非 DSH 生态；Android 设备上不需要 Go）
+
+Android 设备上没有 Go 环境，**在宿主机（Linux / macOS / WSL / Git Bash）交叉编译**即可：
+
+```bash
+./scripts/build-android.sh                    # 输出 dist/dsh-dl-android-arm64
+./scripts/build-android.sh --abi arm64-v8a --out /tmp/dsh-dl-android-arm64
+```
+
+脚本自动设置 `GOOS=android GOARCH=arm64 CGO_ENABLED=0`，并附加 `-checklinkname=0`
+（Go ≥1.23 下 `anacrolix/torrent` 依赖的 `anet` 使用 `//go:linkname`，默认会被链接器拒绝）。
+也支持 `--abi armeabi-v7a|x86_64|x86`（对应 `GOARCH=arm|amd64|386`）。
+产物使用 Android linker（`/system/bin/linker64`），可直接在 Android 8+ arm64 设备上运行。
 
 ## 预编译二进制（GitHub Releases）
 
@@ -51,7 +61,7 @@ Release 页面提供各平台静态二进制（`CGO_ENABLED=0`，`-trimpath -s -
 | Android arm64-v8a（`GOOS=android GOARCH=arm64`；供非 DSH 生态使用） | `dsh-dl-android-arm64` |
 
 > Android 版使用 Android linker（`/system/bin/linker64`），在 Android 8+ arm64 设备上可直接运行；
-> 构建时需要 `-checklinkname=0`（见上方构建命令）。DSH 插件本身不使用这个平台，仅用于扩展其他生态。
+> 构建请用 `scripts/build-android.sh`（会自动加 `-checklinkname=0`）。DSH 插件本身不使用这个平台，仅用于扩展其他生态。
 
 下载地址形如 `https://github.com/CXk253-chenxing/dsh-dl-kernel/releases/latest/download/dsh-dl-linux-amd64`。
 配套插件 `dsh-chunk-download` 在找不到内核二进制时会**自动从这里下载并缓存**（`~/.dsh/chunk-download/bin/<platform>/dsh-dl`），
