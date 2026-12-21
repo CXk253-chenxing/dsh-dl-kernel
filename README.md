@@ -42,14 +42,18 @@ Android 设备上没有 Go 环境，**在宿主机（Linux / macOS / WSL / Git B
 ./scripts/build-android.sh --abi arm64-v8a --out /tmp/dsh-dl-android-arm64
 ```
 
-脚本自动设置 `GOOS=android GOARCH=arm64 CGO_ENABLED=0`，并附加 `-checklinkname=0`
+脚本自动设置 `GOOS=android GOARCH=arm64 CGO_ENABLED=1`，并附加 `-checklinkname=0`
 （Go ≥1.23 下 `anacrolix/torrent` 依赖的 `anet` 使用 `//go:linkname`，默认会被链接器拒绝）。
+需要 Android NDK：设置 `ANDROID_NDK_HOME`（或使用 `/opt/android-ndk`、`$ANDROID_HOME/ndk/*`）；可用 `GO_ANDROID_API` 指定 API（默认 24）。
 也支持 `--abi armeabi-v7a|x86_64|x86`（对应 `GOARCH=arm|amd64|386`）。
-产物使用 Android linker（`/system/bin/linker64`），可直接在 Android 8+ arm64 设备上运行。
+
+> **为什么 Android 版必须用 CGO**：Android 没有 `/etc/resolv.conf`，纯 Go 解析器无法解析域名；
+> CGO 会使用 bionic 的 `getaddrinfo`（经 Android netd 解析）。C++ 运行时用 `-static-libstdc++` 静态链接，
+> 产物只依赖系统库 `libc/libm/libdl/liblog`，使用 Android linker（`/system/bin/linker64`），可在 Android 8+ arm64 设备上直接运行。
 
 ## 预编译二进制（GitHub Releases）
 
-Release 页面提供各平台静态二进制（`CGO_ENABLED=0`，`-trimpath -s -w`）：
+Release 页面提供各平台预编译二进制（除 Android 版使用 CGO 解析器外，其余为 `CGO_ENABLED=0` 静态二进制，`-trimpath -s -w`）：
 
 | 平台 | 资产 |
 | --- | --- |
@@ -58,10 +62,10 @@ Release 页面提供各平台静态二进制（`CGO_ENABLED=0`，`-trimpath -s -
 | macOS arm64 / amd64 | `dsh-dl-darwin-arm64` / `dsh-dl-darwin-amd64` |
 | Windows amd64 | `dsh-dl-windows-amd64.exe` |
 | Windows 386 / x86（32 位；插件 0.5.4+ 自动选择） | `dsh-dl-windows-386.exe` |
-| Android arm64-v8a（`GOOS=android GOARCH=arm64`；供非 DSH 生态使用） | `dsh-dl-android-arm64` |
+| Android arm64-v8a（`GOOS=android GOARCH=arm64`，CGO/bionic 解析器；供非 DSH 生态使用） | `dsh-dl-android-arm64` |
 
 > Android 版使用 Android linker（`/system/bin/linker64`），在 Android 8+ arm64 设备上可直接运行；
-> 构建请用 `scripts/build-android.sh`（会自动加 `-checklinkname=0`）。DSH 插件本身不使用这个平台，仅用于扩展其他生态。
+> 构建请用 `scripts/build-android.sh`（自动设置 CGO/NDK 并加 `-checklinkname=0`）。DSH 插件本身不使用这个平台，仅用于扩展其他生态。
 
 下载地址形如 `https://github.com/CXk253-chenxing/dsh-dl-kernel/releases/latest/download/dsh-dl-linux-amd64`。
 配套插件 `dsh-chunk-download` 在找不到内核二进制时会**自动从这里下载并缓存**（`~/.dsh/chunk-download/bin/<platform>/dsh-dl`），
