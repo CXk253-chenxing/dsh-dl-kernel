@@ -24,10 +24,12 @@ func usage() {
   dsh-dl serve [选项]            NDJSON 服务模式（stdin 命令 / stdout 事件）
   dsh-dl detect <url>            协议探测（打印 JSON：协议/大小/Range/ETag/文件名）
   dsh-dl protocols               列出协议支持状态
+  dsh-dl dir [目录]              查看/设置默认下载目录（Android 默认 /storage/emulated/0/Download）
   dsh-dl version
 
 选项：
-  --dir <目录>         下载目录（默认 .）
+  --dir <目录>         下载目录（默认：Android /storage/emulated/0/Download；其它平台 .）
+                       可用 dsh-dl dir <目录> 持久修改，或环境变量 DSH_DL_DIR 覆盖
   --name <文件名>      指定文件名（默认按 Content-Disposition / URL 推断）
   --conn <n>           连接数（默认 8）
   --min-seg <字节>     最小分片（默认 1MiB）
@@ -73,6 +75,8 @@ func main() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(engine.Protocols())
+	case "dir":
+		os.Exit(cmdDir(os.Args[2:]))
 	default:
 		usage()
 		os.Exit(2)
@@ -81,7 +85,7 @@ func main() {
 
 func cmdFetch(args []string) int {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
-	dir := fs.String("dir", ".", "download dir")
+	dir := fs.String("dir", defaultDownloadDir(), "download dir")
 	name := fs.String("name", "", "file name")
 	conns := fs.Int("conn", 16, "connections")
 	minSeg := fs.Int64("min-seg", 1<<20, "min segment size")
@@ -187,6 +191,13 @@ func cmdFetch(args []string) int {
 }
 
 func defaultStateDir() string {
+	if currentGOOS == "android" {
+		// Android 上 HOME 可能未设置或为 "/"（adb shell），此时回退到 /sdcard 下的隐藏目录。
+		if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
+			return strings.TrimRight(home, "/") + "/.dsh/dsh-dl"
+		}
+		return "/sdcard/.dsh/dsh-dl"
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return "dsh-dl-state"
@@ -247,6 +258,7 @@ type rpcRequest struct {
 	URL     string          `json:"url,omitempty"`
 	URLs    []string        `json:"urls,omitempty"`
 	Rate    int64           `json:"rate,omitempty"`
+	Dir     string          `json:"dir,omitempty"`
 	Options *engine.Options `json:"options,omitempty"`
 }
 
@@ -261,8 +273,20 @@ func cmdServe(args []string) int {
 	fs.Var(&servePrefixes, "mirror-prefix", "mirror prefix for autoMirror (repeatable)")
 	serveOverseas := mirrorFlag{}
 	fs.Var(&serveOverseas, "overseas-host", "host suffix routed via proxy when autoProxy (repeatable)")
+	dir := fs.String("dir", defaultDownloadDir(), "default download dir for tasks without options.dir")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	dirFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "dir" {
+			dirFlagSet = true
+		}
+	})
+	serveDir := *dir
+	serveDirSource := "flag"
+	if !dirFlagSet {
+		serveDirSource = downloadDirSource(currentGOOS)
 	}
 
 	var outMu sync.Mutex
@@ -279,6 +303,7 @@ func cmdServe(args []string) int {
 	eng := engine.NewWithConfig(*stateDir, engine.Config{
 		MaxConcurrent: *maxConcurrent, GlobalRate: *globalRate, HostLimit: *hostLimit,
 		MirrorPrefixes: []string(servePrefixes), OverseasHosts: []string(serveOverseas),
+		DefaultDir: serveDir,
 	}, func(ev engine.Event) { write(ev) })
 
 	if *resume {
@@ -302,6 +327,9 @@ func cmdServe(args []string) int {
 			opts := engine.Options{}
 			if req.Options != nil {
 				opts = *req.Options
+			}
+			if strings.TrimSpace(opts.Dir) == "" {
+				opts.Dir = serveDir
 			}
 			urls := append([]string{}, req.URLs...)
 			if req.URL != "" {
@@ -366,6 +394,34 @@ func cmdServe(args []string) int {
 		case "limit":
 			eng.SetGlobalRate(req.Rate)
 			write(map[string]any{"ev": "ok", "op": "limit", "rate": req.Rate})
+		case "getdir":
+			write(map[string]any{"ev": "dir", "dir": serveDir, "source": serveDirSource})
+		case "setdir":
+			newDir := strings.TrimSpace(req.Dir)
+			if newDir == "" {
+				if err := clearSavedDir(); err != nil {
+					write(map[string]any{"ev": "error", "message": "清除下载目录设置失败: " + err.Error()})
+					break
+				}
+				serveDir = defaultDownloadDir()
+				serveDirSource = downloadDirSource(currentGOOS)
+				eng.SetDefaultDir(serveDir)
+				write(map[string]any{"ev": "ok", "op": "setdir", "dir": serveDir, "source": serveDirSource})
+				break
+			}
+			abs, err := prepareDownloadDir(newDir)
+			if err != nil {
+				write(map[string]any{"ev": "error", "message": "设置下载目录失败: " + err.Error()})
+				break
+			}
+			if err := saveSavedDir(abs); err != nil {
+				write(map[string]any{"ev": "error", "message": "保存下载目录设置失败: " + err.Error()})
+				break
+			}
+			serveDir = abs
+			serveDirSource = "setdir"
+			eng.SetDefaultDir(serveDir)
+			write(map[string]any{"ev": "ok", "op": "setdir", "dir": serveDir, "source": serveDirSource})
 		case "shutdown":
 			write(map[string]any{"ev": "ok", "op": "shutdown"})
 			return 0

@@ -616,3 +616,63 @@ func TestPauseCancelTerminalValidation(t *testing.T) {
 		t.Fatalf("expected canceled after cancel retried, got %s", st)
 	}
 }
+
+// 任务未显式指定 Dir 时使用 Config.DefaultDir；SetDefaultDir 可运行时修改。
+func TestDefaultDir(t *testing.T) {
+	payload := makePayload(64 << 10)
+	srv := rangeServer(payload, `"v-dir"`, true)
+	defer srv.Close()
+	dir1 := t.TempDir()
+	dir2 := t.TempDir()
+	eng := NewWithConfig(t.TempDir(), Config{DefaultDir: dir1}, nil)
+	if got := eng.DefaultDir(); got != dir1 {
+		t.Fatalf("DefaultDir() = %q", got)
+	}
+	task, err := eng.Add(srv.URL+"/a.bin", Options{Connections: 2, MinSegmentSize: 32 << 10, Dir: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task.Dir != dir1 {
+		t.Fatalf("task dir = %q, want %q", task.Dir, dir1)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	done, err := eng.Wait(ctx, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if done.Status != StatusCompleted {
+		t.Fatalf("status=%s err=%s", done.Status, done.Error)
+	}
+	got, err := os.ReadFile(filepath.Join(dir1, done.Name))
+	if err != nil {
+		t.Fatalf("read default dir output: %v", err)
+	}
+	if shaOf(got) != shaOf(payload) {
+		t.Fatal("content mismatch")
+	}
+
+	eng.SetDefaultDir(dir2)
+	task2, err := eng.Add(srv.URL+"/b.bin", Options{Connections: 2, MinSegmentSize: 32 << 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task2.Dir != dir2 {
+		t.Fatalf("task2 dir = %q, want %q", task2.Dir, dir2)
+	}
+	if _, err := eng.Wait(ctx, task2.ID); err != nil {
+		t.Fatal(err)
+	}
+	// 显式 Dir 优先于默认目录
+	dir3 := t.TempDir()
+	task3, err := eng.Add(srv.URL+"/c.bin", Options{Connections: 2, MinSegmentSize: 32 << 10, Dir: dir3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if task3.Dir != dir3 {
+		t.Fatalf("task3 dir = %q, want %q", task3.Dir, dir3)
+	}
+	if _, err := eng.Wait(ctx, task3.ID); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -26,6 +26,7 @@ type Config struct {
 	MirrorPrefixes []string // AutoMirror 的镜像前缀（如 https://gh-proxy.com/）
 	OverseasHosts  []string // AutoProxy 模式下走代理的域名后缀（空 = DefaultOverseasHosts）
 	ED2KServers    []string // 默认 ED2K 服务器列表
+	DefaultDir     string   // 任务未指定 Dir 时的默认下载目录（空 = "."）
 }
 
 // Engine 是内核的入口：管理任务、事件与状态目录。
@@ -40,6 +41,7 @@ type Engine struct {
 	mirrorPrefixes []string
 	overseasHosts  []string
 	ed2kServers    []string
+	defaultDir     string
 	btGlobal       *rate.Limiter
 
 	hostSemMu sync.Mutex
@@ -76,7 +78,7 @@ func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 	}
 	e := &Engine{tasks: map[string]*taskState{}, stateDir: stateDir, emit: emit,
 		maxConcurrent: cfg.MaxConcurrent, hostLimit: cfg.HostLimit, mirrorPrefixes: cfg.MirrorPrefixes,
-		overseasHosts: cfg.OverseasHosts, ed2kServers: cfg.ED2KServers}
+		overseasHosts: cfg.OverseasHosts, ed2kServers: cfg.ED2KServers, defaultDir: cfg.DefaultDir}
 	if e.hostLimit <= 0 {
 		e.hostLimit = 32
 	}
@@ -97,6 +99,20 @@ func NewWithConfig(stateDir string, cfg Config, emit func(Event)) *Engine {
 
 // HostLimit 返回每主机连接上限。
 func (e *Engine) HostLimit() int { return e.hostLimit }
+
+// DefaultDir 返回任务未指定 Dir 时使用的默认下载目录。
+func (e *Engine) DefaultDir() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.defaultDir
+}
+
+// SetDefaultDir 修改任务未指定 Dir 时使用的默认下载目录（空 = 沿用 "."）。
+func (e *Engine) SetDefaultDir(dir string) {
+	e.mu.Lock()
+	e.defaultDir = dir
+	e.mu.Unlock()
+}
 
 // GlobalLimiter 返回全局限速器。
 func (e *Engine) GlobalLimiter() *Limiter { return e.globalLim }
@@ -192,6 +208,9 @@ func (e *Engine) emitEvent(ev Event) {
 func (e *Engine) Add(url string, opts Options) (*Task, error) {
 	if url == "" {
 		return nil, fmt.Errorf("empty url")
+	}
+	if opts.Dir == "" {
+		opts.Dir = e.DefaultDir()
 	}
 	opts = normalizeOptions(opts)
 	// 文件名只能是纯文件名：拒绝路径分隔符与 ..（防止写到 dir 之外）。

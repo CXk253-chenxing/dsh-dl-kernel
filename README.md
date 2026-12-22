@@ -51,6 +51,25 @@ Android 设备上没有 Go 环境，**在宿主机（Linux / macOS / WSL / Git B
 > CGO 会使用 bionic 的 `getaddrinfo`（经 Android netd 解析）。C++ 运行时用 `-static-libstdc++` 静态链接，
 > 产物只依赖系统库 `libc/libm/libdl/liblog`，使用 Android linker（`/system/bin/linker64`），可在 Android 8+ arm64 设备上直接运行。
 
+### 默认下载目录与修改接口
+
+- **Android 版默认下载目录**：`/storage/emulated/0/Download/`（其它平台仍为当前目录 `.`）。
+- 修改默认下载位置（优先级从高到低）：
+  1. 单次参数：`dsh-dl fetch <url> --dir <目录>`；`dsh-dl serve --dir <目录>`（之后未指定 `options.dir` 的任务都用它）
+  2. 环境变量：`DSH_DL_DIR=<目录>`（fetch / serve 都生效）
+  3. 持久化配置：`dsh-dl dir <目录>`（写入 `<stateDir>/config.json`；可用 `DSH_DL_CONFIG=<文件>` 指定配置路径）
+     - `dsh-dl dir`：查看当前默认下载目录；`dsh-dl dir --json` 输出 `{"dir":"...","source":"..."}`
+     - `dsh-dl dir --set <目录>`：同上（等价于 `dsh-dl dir <目录>`）
+     - `dsh-dl dir --reset`：清除已保存的设置，恢复平台默认目录
+  4. 平台默认：Android → `/storage/emulated/0/Download/`；其它平台 → `.`
+- **NDJSON serve 接口**（供其他生态/宿主程序调用）：
+  - `{"op":"getdir"}` → `{"ev":"dir","dir":"...","source":"..."}`
+  - `{"op":"setdir","dir":"/path"}` → 设置并持久化默认下载目录，之后未带 `options.dir` 的 `add` 使用它；
+    `{"op":"setdir","dir":""}` 清除设置并恢复平台默认
+- **Go 库接口**：`engine.Config{DefaultDir: "..."}`；运行时可用 `eng.SetDefaultDir(dir)` / `eng.DefaultDir()`。
+- Android 上若 `HOME` 未设置或为 `/`（如 adb shell），状态/配置目录回退到 `/sdcard/.dsh/dsh-dl`；
+  仍可通过 `--state <目录>` 或 `DSH_DL_CONFIG=<文件>` 覆盖。
+
 ## 预编译二进制（GitHub Releases）
 
 Release 页面提供各平台预编译二进制（除 Android 版使用 CGO 解析器外，其余为 `CGO_ENABLED=0` 静态二进制，`-trimpath -s -w`）：
