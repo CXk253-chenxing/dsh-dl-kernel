@@ -263,6 +263,7 @@ type rpcRequest struct {
 }
 
 func cmdServe(args []string) int {
+	armParentDeathSignal()
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	stateDir := fs.String("state", defaultStateDir(), "state dir")
 	maxConcurrent := fs.Int("max-concurrent", 0, "max concurrent tasks")
