@@ -77,7 +77,7 @@ func (e *Engine) downloadED2K(ctx context.Context, ts *taskState, opts Options) 
 		client.Close()
 	}()
 
-	tmpDir, _ := os.MkdirTemp("", "dsh-dl-ed2k-*")
+	tmpDir, _ := os.MkdirTemp("", "tts-kernel-ed2k-*")
 	defer os.RemoveAll(tmpDir)
 	httpClient := e.clientFor(opts)
 

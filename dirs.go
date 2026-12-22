@@ -14,9 +14,21 @@ import (
 const androidDownloadDir = "/storage/emulated/0/Download"
 
 const (
-	dirEnv    = "DSH_DL_DIR"    // 环境变量覆盖默认下载目录
-	configEnv = "DSH_DL_CONFIG" // 自定义配置文件路径
+	dirEnv          = "TTS_DIR"       // 环境变量覆盖默认下载目录
+	configEnv       = "TTS_CONFIG"    // 自定义配置文件路径
+	legacyDirEnv    = "DSH_DL_DIR"    // 旧环境变量（兼容）
+	legacyConfigEnv = "DSH_DL_CONFIG" // 旧环境变量（兼容）
 )
+
+// envLookup 依次查找环境变量，返回值和命中的变量名。
+func envLookup(names ...string) (string, string) {
+	for _, n := range names {
+		if v := strings.TrimSpace(os.Getenv(n)); v != "" {
+			return v, n
+		}
+	}
+	return "", ""
+}
 
 // currentGOOS 单独抽出，便于测试时模拟 Android 默认目录。
 var currentGOOS = runtime.GOOS
@@ -30,10 +42,10 @@ func platformDefaultDownloadDir(goos string) string {
 	return "."
 }
 
-// configPath 返回持久化配置路径：优先 $DSH_DL_CONFIG，否则 <stateDir>/config.json。
-// Android 无 HOME 时 Go 的 UserHomeDir 返回 /sdcard，即 /sdcard/.dsh/dsh-dl/config.json。
+// configPath 返回持久化配置路径：优先 $TTS_CONFIG（兼容旧 $DSH_DL_CONFIG），否则 <stateDir>/config.json。
+// Android 无 HOME 时 Go 的 UserHomeDir 返回 /sdcard，即 /sdcard/.dsh/tts-kernel/config.json。
 func configPath() string {
-	if p := strings.TrimSpace(os.Getenv(configEnv)); p != "" {
+	if p, _ := envLookup(configEnv, legacyConfigEnv); p != "" {
 		return p
 	}
 	return filepath.Join(defaultStateDir(), "config.json")
@@ -95,14 +107,14 @@ func expandTilde(p string) string {
 }
 
 // resolveDownloadDir 按优先级解析默认下载目录：
-//  1. 环境变量 DSH_DL_DIR
-//  2. 持久化配置（dsh-dl dir <目录> / serve setdir 写入）
+//  1. 环境变量 TTS_DIR（兼容旧 DSH_DL_DIR）
+//  2. 持久化配置（tts-kernel dir <目录> / serve setdir 写入）
 //  3. 平台默认：Android → /storage/emulated/0/Download，其它 → "."
 //
 // 返回值第二项是来源说明（env / config / android-default / default）。
 func resolveDownloadDir(goos string) (string, string) {
-	if v := strings.TrimSpace(os.Getenv(dirEnv)); v != "" {
-		return expandTilde(v), "env:" + dirEnv
+	if v, name := envLookup(dirEnv, legacyDirEnv); v != "" {
+		return expandTilde(v), "env:" + name
 	}
 	if v := loadSavedDir(); v != "" {
 		return expandTilde(v), "config:" + configPath()
@@ -155,7 +167,7 @@ func printDirInfo(dir, source string, asJSON bool) {
 	fmt.Println(dir)
 }
 
-// cmdDir 实现 `dsh-dl dir [目录]`：查看 / 设置 / 重置默认下载目录。
+// cmdDir 实现 `tts-kernel dir [目录]`：查看 / 设置 / 重置默认下载目录。
 func cmdDir(args []string) int {
 	fs := flag.NewFlagSet("dir", flag.ContinueOnError)
 	asJSON := fs.Bool("json", false, "以 JSON 输出 {dir,source}")
@@ -204,8 +216,8 @@ func cmdDir(args []string) int {
 		return 1
 	}
 	dir, source := resolveDownloadDir(currentGOOS)
-	if env := strings.TrimSpace(os.Getenv(dirEnv)); env != "" {
-		fmt.Fprintf(os.Stderr, "提示：环境变量 %s 已设置，当前生效目录仍为 %s\n", dirEnv, env)
+	if env, name := envLookup(dirEnv, legacyDirEnv); env != "" {
+		fmt.Fprintf(os.Stderr, "提示：环境变量 %s 已设置，当前生效目录仍为 %s\n", name, env)
 	}
 	if *asJSON {
 		printDirInfo(dir, source, true)

@@ -16,7 +16,7 @@ while [ $# -gt 0 ]; do
       cat <<'EOF'
 用法: scripts/build-android.sh [--abi arm64-v8a|armeabi-v7a|x86_64|x86] [--out 文件]
 在宿主机交叉编译 Android 内核（Android 设备上不需要 Go 环境）。
-默认输出 dist/dsh-dl-android-arm64；自动设置 GOOS=android、CGO（Android DNS 解析器）与 -checklinkname=0。
+默认输出 dist/tts-kernel-android-arm64；自动设置 GOOS=android、CGO（Android DNS 解析器）与 -checklinkname=0。
 需要 Android NDK：设置 ANDROID_NDK_HOME，或使用 /opt/android-ndk / $ANDROID_HOME/ndk/*。
 EOF
       exit 0 ;;
@@ -25,10 +25,10 @@ EOF
 done
 
 case "$ABI" in
-  arm64|arm64-v8a) GOARCH=arm64; ASSET=dsh-dl-android-arm64; CLANG_PREFIX=aarch64-linux-android ;;
-  arm|armeabi-v7a) GOARCH=arm; GOARM=7; ASSET=dsh-dl-android-arm; CLANG_PREFIX=armv7a-linux-androideabi ;;
-  amd64|x86_64) GOARCH=amd64; ASSET=dsh-dl-android-amd64; CLANG_PREFIX=x86_64-linux-android ;;
-  386|x86) GOARCH=386; ASSET=dsh-dl-android-386; CLANG_PREFIX=i686-linux-android ;;
+  arm64|arm64-v8a) GOARCH=arm64; ASSET=tts-kernel-android-arm64; CLANG_PREFIX=aarch64-linux-android ;;
+  arm|armeabi-v7a) GOARCH=arm; GOARM=7; ASSET=tts-kernel-android-arm; CLANG_PREFIX=armv7a-linux-androideabi ;;
+  amd64|x86_64) GOARCH=amd64; ASSET=tts-kernel-android-amd64; CLANG_PREFIX=x86_64-linux-android ;;
+  386|x86) GOARCH=386; ASSET=tts-kernel-android-386; CLANG_PREFIX=i686-linux-android ;;
   *) echo "不支持的 ABI: $ABI（可用 arm64-v8a / armeabi-v7a / x86_64 / x86）" >&2; exit 2 ;;
 esac
 [ -n "$OUT" ] || OUT="dist/$ASSET"

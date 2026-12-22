@@ -14,29 +14,29 @@ import (
 	"syscall"
 	"time"
 
-	"dsh-dl/internal/engine"
+	"tts-kernel/internal/engine"
 )
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `dsh-dl —— DSH 下载内核（M0）
+	fmt.Fprintln(os.Stderr, `tts-kernel —— DSH 下载内核（M0）
 用法：
-  dsh-dl fetch <url> [选项]     下载一个直链
-  dsh-dl serve [选项]            NDJSON 服务模式（stdin 命令 / stdout 事件）
-  dsh-dl detect <url>            协议探测（打印 JSON：协议/大小/Range/ETag/文件名）
-  dsh-dl protocols               列出协议支持状态
-  dsh-dl dir [目录]              查看/设置默认下载目录（Android 默认 /storage/emulated/0/Download）
-  dsh-dl version
+  tts-kernel fetch <url> [选项]     下载一个直链
+  tts-kernel serve [选项]            NDJSON 服务模式（stdin 命令 / stdout 事件）
+  tts-kernel detect <url>            协议探测（打印 JSON：协议/大小/Range/ETag/文件名）
+  tts-kernel protocols               列出协议支持状态
+  tts-kernel dir [目录]              查看/设置默认下载目录（Android 默认 /storage/emulated/0/Download）
+  tts-kernel version
 
 选项：
   --dir <目录>         下载目录（默认：Android /storage/emulated/0/Download；其它平台 .）
-                       可用 dsh-dl dir <目录> 持久修改，或环境变量 DSH_DL_DIR 覆盖
+                       可用 tts-kernel dir <目录> 持久修改，或环境变量 TTS_DIR 覆盖
   --name <文件名>      指定文件名（默认按 Content-Disposition / URL 推断）
   --conn <n>           连接数（默认 8）
   --min-seg <字节>     最小分片（默认 1MiB）
   --rate <字节/秒>     限速，0 不限（默认 0）
   --sha256 <hex>       完成后校验
   --retries <n>        每分片重试次数（默认 3）
-  --state <目录>       状态目录（默认 ~/.dsh/dsh-dl）
+  --state <目录>       状态目录（默认 ~/.dsh/tts-kernel）
   --json               事件以 NDJSON 输出到 stdout
   --proxy <url>        代理（http:// 或 https://）
   --header <k: v>      自定义请求头（可重复）
@@ -64,7 +64,7 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "version":
-		fmt.Println("dsh-dl 0.5.5")
+		fmt.Println("tts-kernel 0.5.5")
 	case "fetch":
 		os.Exit(cmdFetch(os.Args[2:]))
 	case "serve":
@@ -194,15 +194,15 @@ func defaultStateDir() string {
 	if currentGOOS == "android" {
 		// Android 上 HOME 可能未设置或为 "/"（adb shell），此时回退到 /sdcard 下的隐藏目录。
 		if home, err := os.UserHomeDir(); err == nil && home != "" && home != "/" {
-			return strings.TrimRight(home, "/") + "/.dsh/dsh-dl"
+			return strings.TrimRight(home, "/") + "/.dsh/tts-kernel"
 		}
-		return "/sdcard/.dsh/dsh-dl"
+		return "/sdcard/.dsh/tts-kernel"
 	}
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
-		return "dsh-dl-state"
+		return "tts-kernel-state"
 	}
-	return strings.TrimRight(home, "/") + "/.dsh/dsh-dl"
+	return strings.TrimRight(home, "/") + "/.dsh/tts-kernel"
 }
 
 func humanBytes(n int64) string {

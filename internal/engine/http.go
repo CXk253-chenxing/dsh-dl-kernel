@@ -21,7 +21,7 @@ import (
 	"time"
 )
 
-const userAgent = "dsh-dl/0.1 (+https://github.com/CXk253-chenxing/dsh-chunk-download)"
+const userAgent = "tts-kernel/0.1 (+https://github.com/CXk253-chenxing/dsh-chunk-download)"
 
 var httpClient = &http.Client{
 	Transport: &http.Transport{
@@ -575,7 +575,7 @@ func (e *Engine) pickHTTP2(ctx context.Context, ts *taskState, opts Options, tot
 	go func() { defer wg.Done(); s1, ok1 = try("h1") }()
 	go func() { defer wg.Done(); s2, ok2 = try("h2") }()
 	wg.Wait()
-	if os.Getenv("DSH_DL_DEBUG") != "" {
+	if os.Getenv("TTS_DEBUG") != "" || os.Getenv("DSH_DL_DEBUG") != "" {
 		fmt.Fprintf(os.Stderr, "[pickHTTP2] h1 ok=%v %.1f B/s | h2 ok=%v %.1f B/s\n", ok1, s1, ok2, s2)
 	}
 	switch {

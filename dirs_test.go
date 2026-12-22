@@ -106,7 +106,7 @@ func TestPrepareDownloadDir(t *testing.T) {
 }
 
 func TestCurrentGOOSDefault(t *testing.T) {
-	// 当前测试进程是 linux；defaultDownloadDir 应返回 "."（除非外部设置了 DSH_DL_DIR / 配置）
+	// 当前测试进程是 linux；defaultDownloadDir 应返回 "."（除非外部设置了 TTS_DIR / 配置）
 	if runtime.GOOS != "android" {
 		t.Setenv(configEnv, filepath.Join(t.TempDir(), "config.json"))
 		t.Setenv(dirEnv, "")
@@ -122,11 +122,11 @@ func TestAndroidStateDirFallback(t *testing.T) {
 	defer func() { currentGOOS = old }()
 
 	t.Setenv("HOME", "/")
-	if got := defaultStateDir(); got != "/sdcard/.dsh/dsh-dl" {
+	if got := defaultStateDir(); got != "/sdcard/.dsh/tts-kernel" {
 		t.Fatalf("state dir with HOME=/ = %q", got)
 	}
 	t.Setenv("HOME", "/data/local/tmp")
-	if got := defaultStateDir(); got != "/data/local/tmp/.dsh/dsh-dl" {
+	if got := defaultStateDir(); got != "/data/local/tmp/.dsh/tts-kernel" {
 		t.Fatalf("state dir with HOME=/data/local/tmp = %q", got)
 	}
 }

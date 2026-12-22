@@ -1,4 +1,4 @@
-module dsh-dl
+module tts-kernel
 
 go 1.26.12
 
