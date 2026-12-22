@@ -46,7 +46,7 @@ Android devices have no Go toolchain — cross-compile on the host (Linux / macO
 The script sets `GOOS=android GOARCH=arm64 CGO_ENABLED=1` and adds `-checklinkname=0`
 (Go ≥1.23: `anet`, used by `anacrolix/torrent`, relies on `//go:linkname`). An Android NDK is required
 (`ANDROID_NDK_HOME`, or `/opt/android-ndk`, or `$ANDROID_HOME/ndk/*`); set `GO_ANDROID_API` to choose the API level (default 24).
-`--abi armeabi-v7a|x86_64|x86` are also supported (`GOARCH=arm|amd64|386`).
+`--abi armeabi-v7a|x86_64|x86` are also supported (`GOARCH=arm|amd64|386`; `x86_64` outputs `tts-kernel-android-amd64`).
 
 > **Why CGO is required on Android**: Android has no `/etc/resolv.conf`, so Go's pure resolver cannot resolve hostnames.
 > CGO uses bionic `getaddrinfo` (via Android netd). The C++ runtime is linked statically with `-static-libstdc++`;
@@ -85,6 +85,7 @@ Release pages provide prebuilt binaries (static `CGO_ENABLED=0` builds with `-tr
 | Windows amd64 | `tts-kernel-windows-amd64.exe` |
 | Windows 386 / x86 (32-bit; auto-selected by plugin 0.5.4+) | `tts-kernel-windows-386.exe` |
 | Android arm64-v8a (`GOOS=android GOARCH=arm64`, CGO/bionic resolver) | `tts-kernel-android-arm64` |
+| Android x86_64 (`GOOS=android GOARCH=amd64`, CGO/bionic resolver; emulators / non-DSH ecosystems) | `tts-kernel-android-amd64` |
 
 Download URL pattern: `https://github.com/CXk253-chenxing/tts-kernel/releases/latest/download/tts-kernel-linux-amd64`.
 The `dsh-chunk-download` plugin automatically downloads and caches the matching binary under
