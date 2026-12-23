@@ -230,3 +230,28 @@ func cmdDir(args []string) int {
 	}
 	return 0
 }
+
+// dirWithinRoots 检查 abs 是否落在 roots 中任意一个目录内（用 realpath 双重判定，防符号链接逃逸）。
+func dirWithinRoots(abs string, roots []string) bool {
+	inside := func(p, r string) bool {
+		rel, err := filepath.Rel(r, p)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return false
+		}
+		return true
+	}
+	realAbs := abs
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		realAbs = r
+	}
+	for _, root := range roots {
+		r := root
+		if realR, err := filepath.EvalSymlinks(root); err == nil {
+			r = realR
+		}
+		if inside(abs, root) && inside(realAbs, r) {
+			return true
+		}
+	}
+	return false
+}

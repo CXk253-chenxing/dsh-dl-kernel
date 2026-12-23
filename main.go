@@ -18,7 +18,7 @@ import (
 )
 
 func usage() {
-	fmt.Fprintln(os.Stderr, `tts-kernel —— DSH 下载内核（M0）
+	fmt.Fprintln(os.Stderr, `TTS Kernel —— 多协议下载内核（tts-kernel）
 用法：
   tts-kernel fetch <url> [选项]     下载一个直链
   tts-kernel serve [选项]            NDJSON 服务模式（stdin 命令 / stdout 事件）
@@ -275,8 +275,21 @@ func cmdServe(args []string) int {
 	serveOverseas := mirrorFlag{}
 	fs.Var(&serveOverseas, "overseas-host", "host suffix routed via proxy when autoProxy (repeatable)")
 	dir := fs.String("dir", defaultDownloadDir(), "default download dir for tasks without options.dir")
+	allowDirs := mirrorFlag{}
+	fs.Var(&allowDirs, "allow-dir", "restrict default/setdir directories to these roots (repeatable; empty = unrestricted standalone mode)")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	// 若配置了 allow-dir 白名单，则启动 --dir 以及后续 getdir/setdir/add 的默认目录都必须落在其中；
+	// 未配置 --allow-dir 的独立运行模式保持原有行为（不受插件白名单影响）。
+	if len(allowDirs) > 0 {
+		absDirs := make([]string, 0, len(allowDirs))
+		for _, d := range allowDirs {
+			if abs, err := prepareDownloadDir(d); err == nil {
+				absDirs = append(absDirs, abs)
+			}
+		}
+		allowDirs = absDirs
 	}
 	dirFlagSet := false
 	fs.Visit(func(f *flag.Flag) {
@@ -331,6 +344,14 @@ func cmdServe(args []string) int {
 			}
 			if strings.TrimSpace(opts.Dir) == "" {
 				opts.Dir = serveDir
+			}
+			if len(allowDirs) > 0 {
+				absD, err := prepareDownloadDir(opts.Dir)
+				if err != nil || !dirWithinRoots(absD, allowDirs) {
+					write(map[string]any{"ev": "error", "message": fmt.Sprintf("目录不在允许的 allow-dir 范围内: %s", opts.Dir)})
+					continue
+				}
+				opts.Dir = absD
 			}
 			urls := append([]string{}, req.URLs...)
 			if req.URL != "" {
@@ -413,6 +434,10 @@ func cmdServe(args []string) int {
 			abs, err := prepareDownloadDir(newDir)
 			if err != nil {
 				write(map[string]any{"ev": "error", "message": "设置下载目录失败: " + err.Error()})
+				break
+			}
+			if len(allowDirs) > 0 && !dirWithinRoots(abs, allowDirs) {
+				write(map[string]any{"ev": "error", "message": fmt.Sprintf("目录不在允许的 allow-dir 范围内: %s", abs)})
 				break
 			}
 			if err := saveSavedDir(abs); err != nil {

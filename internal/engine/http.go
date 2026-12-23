@@ -303,8 +303,31 @@ func filenameFromDisposition(v string) string {
 func sanitizeName(name string) string {
 	name = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
 	name = strings.TrimSpace(name)
+	name = strings.TrimRight(name, ". ")
 	if name == "." || name == "/" || name == ".." || name == "" {
 		return ""
+	}
+	for _, r := range name {
+		if r < 32 || strings.ContainsRune(`<>:"|?*`, r) {
+			return ""
+		}
+	}
+	// Windows 保留设备名（含带扩展名的 CON.txt 等）
+	stem := strings.ToUpper(name)
+	if i := strings.IndexByte(stem, '.'); i >= 0 {
+		stem = stem[:i]
+	}
+	switch stem {
+	case "CON", "PRN", "AUX", "NUL":
+		return ""
+	}
+	if len(stem) == 4 && (strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT")) {
+		if c := stem[3]; c >= '1' && c <= '9' {
+			return ""
+		}
+	}
+	if len(name) > 255 {
+		name = name[len(name)-255:]
 	}
 	return name
 }

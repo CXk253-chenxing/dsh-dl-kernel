@@ -68,6 +68,7 @@ Android 设备上没有 Go 环境，**在宿主机（Linux / macOS / WSL / Git B
      - `tts-kernel dir --set <目录>`：同上（等价于 `tts-kernel dir <目录>`）
      - `tts-kernel dir --reset`：清除已保存的设置，恢复平台默认目录
   4. 平台默认：Android → `/storage/emulated/0/Download/`；其它平台 → `.`
+- **目录白名单约束（供宿主插件调用）**：`serve --allow-dir <目录>`（可重复）会把 `serve` 的默认目录、`setdir` 以及未显式指定 `options.dir` 的 `add` 限制在这些目录内（词法路径与 realpath 都必须在白名单内）。不传 `--allow-dir` 时独立运行模式不受限。插件 `dsh-chunk-download` 会自动传入 `--allow-dir`（可用配置 `passAllowDir: false` 关闭）。
 - **NDJSON serve 接口**（供其他生态/宿主程序调用）：
   - `{"op":"getdir"}` → `{"ev":"dir","dir":"...","source":"..."}`
   - `{"op":"setdir","dir":"/path"}` → 设置并持久化默认下载目录，之后未带 `options.dir` 的 `add` 使用它；
